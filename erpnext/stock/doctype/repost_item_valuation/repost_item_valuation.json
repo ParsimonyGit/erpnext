@@ -20,7 +20,9 @@
   "via_landed_cost_voucher",
   "allow_zero_rate",
   "recreate_stock_ledgers",
-  "amended_from",
+  "recalculate_valuation_rate",
+  "skip_unchanged_entries",
+  "created_by_scheduler",
   "error_section",
   "error_log",
   "reposting_info_section",
@@ -31,6 +33,7 @@
   "gl_reposting_index",
   "reposting_data_file",
   "vouchers_based_on_item_and_warehouse_section",
+  "amended_from",
   "total_vouchers",
   "column_break_yqwo",
   "vouchers_posted"
@@ -237,13 +240,37 @@
    "label": "Reposting Data File",
    "no_copy": 1,
    "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "recalculate_valuation_rate",
+   "fieldtype": "Check",
+   "hidden": 1,
+   "label": "Recalculate Valuation Rate"
+  },
+  {
+   "default": "0",
+   "description": "Stop reposting an item and warehouse at a later Stock Reconciliation, or when its balance is the same as the saved ledger. Reposts made by stock transactions set this.",
+   "fieldname": "skip_unchanged_entries",
+   "fieldtype": "Check",
+   "label": "Skip Unchanged Entries"
+  },
+  {
+   "default": "0",
+   "depends_on": "created_by_scheduler",
+   "fieldname": "created_by_scheduler",
+   "fieldtype": "Check",
+   "in_standard_filter": 1,
+   "label": "Created by Scheduler",
+   "no_copy": 1,
+   "read_only": 1
   }
  ],
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "is_submittable": 1,
  "links": [],
- "modified": "2026-03-27 19:59:58.637964",
+ "modified": "2026-11-24 11:55:23.809206",
  "modified_by": "Administrator",
  "module": "Stock",
  "name": "Repost Item Valuation",

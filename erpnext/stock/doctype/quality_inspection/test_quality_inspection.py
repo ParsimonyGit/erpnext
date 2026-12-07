@@ -1,6 +1,8 @@
 # Copyright (c) 2015, Frappe Technologies Pvt. Ltd. and Contributors and Contributors
 # See license.txt
 
+from unittest.mock import patch
+
 import frappe
 from frappe.tests.utils import FrappeTestCase, change_settings
 from frappe.utils import nowdate
@@ -42,10 +44,10 @@ class TestQualityInspection(FrappeTestCase):
 		dn.reload()
 		dn.submit()
 
-		qa.reload()
-		qa.cancel()
 		dn.reload()
 		dn.cancel()
+		qa.reload()
+		qa.cancel()
 
 	def test_qa_not_submit(self):
 		dn = create_delivery_note(item_code="_Test Item with QA", do_not_submit=True)
@@ -57,6 +59,27 @@ class TestQualityInspection(FrappeTestCase):
 
 		qa.delete()
 		dn.delete()
+
+	def test_doc_update_published_for_reference_on_submit(self):
+		"""Submitting a QI publishes doc_update so open reference forms resync their timestamp."""
+		dn = create_delivery_note(item_code="_Test Item with QA", do_not_submit=True)
+		qa = create_quality_inspection(
+			reference_type="Delivery Note", reference_name=dn.name, do_not_submit=True
+		)
+
+		with patch.object(frappe, "publish_realtime") as publish_realtime:
+			qa.submit()
+
+		reference_updates = [
+			call
+			for call in publish_realtime.call_args_list
+			if call.args and call.args[0] == "doc_update" and call.kwargs.get("docname") == dn.name
+		]
+		self.assertEqual(len(reference_updates), 1)
+
+		message = reference_updates[0].args[1]
+		self.assertEqual(message["doctype"], "Delivery Note")
+		self.assertEqual(message["modified"], frappe.db.get_value("Delivery Note", dn.name, "modified"))
 
 	def test_value_based_qi_readings(self):
 		# Test QI based on acceptance values (Non formula)
@@ -177,10 +200,10 @@ class TestQualityInspection(FrappeTestCase):
 		se.submit()  # when allowed in Stock settings, allow rejected QI
 
 		# teardown
-		qa.reload()
-		qa.cancel()
 		se.reload()
 		se.cancel()
+		qa.reload()
+		qa.cancel()
 		frappe.db.set_single_value("Stock Settings", "action_if_quality_inspection_is_rejected", "Stop")
 
 	def test_qi_status(self):
@@ -275,6 +298,152 @@ class TestQualityInspection(FrappeTestCase):
 		self.assertFalse(qc)
 
 		se.delete()
+
+	def test_qi_of_another_document_or_item_is_refused(self):
+		from erpnext.stock.doctype.delivery_note.test_delivery_note import create_delivery_note
+		from erpnext.stock.doctype.purchase_receipt.test_purchase_receipt import make_purchase_receipt
+
+		frappe.db.set_value(
+			"Item",
+			"_Test Item with QA",
+			{"inspection_required_before_purchase": 1, "inspection_required_before_delivery": 1},
+		)
+		other_receipt = make_purchase_receipt(item_code="_Test Item with QA", do_not_submit=True)
+		qa = create_quality_inspection(
+			reference_type="Purchase Receipt", reference_name=other_receipt.name, inspection_type="Incoming"
+		)
+
+		delivery_note = create_delivery_note(item_code="_Test Item with QA", do_not_save=True)
+		delivery_note.items[0].quality_inspection = qa.name
+		self.assertRaises(frappe.ValidationError, delivery_note.insert)
+
+	@change_settings("Stock Settings", {"action_if_quality_inspection_is_not_submitted": "Stop"})
+	def test_second_qi_does_not_take_over_inspected_row(self):
+		from erpnext.stock.doctype.purchase_receipt.test_purchase_receipt import make_purchase_receipt
+
+		frappe.db.set_value("Item", "_Test Item with QA", "inspection_required_before_purchase", 1)
+		receipt = make_purchase_receipt(item_code="_Test Item with QA", do_not_submit=True)
+		first = create_quality_inspection(
+			reference_type="Purchase Receipt", reference_name=receipt.name, inspection_type="Incoming"
+		)
+		receipt.reload()
+		receipt.submit()
+
+		second = create_quality_inspection(
+			reference_type="Purchase Receipt",
+			reference_name=receipt.name,
+			inspection_type="Incoming",
+			do_not_save=True,
+		)
+		self.assertRaises(frappe.ValidationError, second.save)
+		self.assertEqual(
+			frappe.db.get_value("Purchase Receipt Item", receipt.items[0].name, "quality_inspection"),
+			first.name,
+		)
+
+	def test_batch_qi_links_to_its_batch_row(self):
+		from erpnext.stock.doctype.item.test_item import make_item
+		from erpnext.stock.doctype.purchase_receipt.test_purchase_receipt import make_purchase_receipt
+
+		item = make_item(
+			properties={"is_stock_item": 1, "has_batch_no": 1, "inspection_required_before_purchase": 1}
+		).name
+		batches = [
+			frappe.get_doc({"doctype": "Batch", "item": item, "batch_id": f"{item}-QI-{i}"}).insert().name
+			for i in range(2)
+		]
+
+		receipt = make_purchase_receipt(item_code=item, qty=1, do_not_save=True, use_serial_batch_fields=1)
+		receipt.items[0].batch_no = batches[0]
+		second_row = receipt.items[0].as_dict().copy()
+		second_row.update({"name": None, "idx": None, "batch_no": batches[1]})
+		receipt.append("items", second_row)
+		receipt.insert()
+
+		qa = create_quality_inspection(
+			item_code=item,
+			reference_type="Purchase Receipt",
+			reference_name=receipt.name,
+			inspection_type="Incoming",
+			do_not_submit=True,
+			do_not_save=True,
+		)
+		qa.batch_no = batches[1]
+		qa.save()
+
+		self.assertEqual(qa.child_row_reference, receipt.items[1].name)
+
+	def test_qi_of_submitted_receipt_cannot_be_cancelled(self):
+		from erpnext.stock.doctype.purchase_receipt.test_purchase_receipt import make_purchase_receipt
+
+		frappe.db.set_value("Item", "_Test Item with QA", "inspection_required_before_purchase", 1)
+		receipt = make_purchase_receipt(item_code="_Test Item with QA", do_not_submit=True)
+		qa = create_quality_inspection(
+			reference_type="Purchase Receipt", reference_name=receipt.name, inspection_type="Incoming"
+		)
+		receipt.reload()
+		receipt.submit()
+
+		self.assertRaises(frappe.ValidationError, qa.cancel)
+
+		receipt.cancel()
+		qa.reload()
+		qa.cancel()
+		self.assertEqual(qa.docstatus, 2)
+
+	def test_job_card_cancel_ignores_its_quality_inspection(self):
+		from unittest.mock import patch
+
+		job_card = frappe.get_doc("Job Card", make_minimal_job_card(production_item="_Test Item"))
+		with (
+			patch.object(type(job_card), "update_work_order"),
+			patch.object(type(job_card), "set_transferred_qty"),
+		):
+			job_card.on_cancel()
+
+		self.assertIn("Quality Inspection", job_card.ignore_linked_doctypes)
+
+	def test_job_card_qi_keeps_manually_rejected_reading(self):
+		create_quality_inspection_parameter("Finish")
+		parameter = {"specification": "Finish", "numeric": 0, "value": "OK"}
+		if not frappe.db.exists("Quality Inspection Template", "_Test QI Template Finish"):
+			frappe.get_doc(
+				{
+					"doctype": "Quality Inspection Template",
+					"quality_inspection_template_name": "_Test QI Template Finish",
+					"item_quality_inspection_parameter": [parameter],
+				}
+			).insert()
+		item = create_item("_Test Item QI Finish")
+		item.db_set("quality_inspection_template", "_Test QI Template Finish")
+
+		qa = create_quality_inspection(
+			item_code=item.name,
+			inspection_type="In Process",
+			reference_type="Job Card",
+			reference_name=make_minimal_job_card(production_item=item.name),
+			readings=[
+				dict(parameter, reading_value="Scratched", manual_inspection=1, status="Rejected"),
+			],
+			do_not_submit=True,
+		)
+
+		self.assertEqual(qa.readings[0].status, "Rejected")
+		self.assertEqual(qa.status, "Rejected")
+
+
+def make_minimal_job_card(production_item):
+	"""db_insert a minimal submitted Job Card row carrying only the columns the
+	converted UPDATE reads (name, production_item, quality_inspection, modified)."""
+	jc = frappe.new_doc("Job Card")
+	jc.name = "_T-Job Card-" + frappe.utils.random_string(10)
+	jc.flags.name_set = True
+	jc.production_item = production_item
+	jc.company = "_Test Company"
+	jc.for_quantity = 1
+	jc.docstatus = 1
+	jc.db_insert()
+	return jc.name
 
 
 def create_quality_inspection(**args):

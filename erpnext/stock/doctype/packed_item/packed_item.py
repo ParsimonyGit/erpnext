@@ -5,13 +5,14 @@
 
 
 import json
+from collections import Counter
 
 import frappe
 import frappe.defaults
 from frappe.model.document import Document
-from frappe.utils import flt
+from frappe.utils import cint, flt
 
-from erpnext.stock.get_item_details import get_item_details, get_price_list_rate
+from erpnext.stock.get_item_details import get_conversion_factor, get_item_details, get_price_list_rate
 
 
 class PackedItem(Document):
@@ -45,6 +46,7 @@ class PackedItem(Document):
 		projected_qty: DF.Float
 		qty: DF.Float
 		rate: DF.Currency
+		received_qty: DF.Float
 		serial_and_batch_bundle: DF.Link | None
 		serial_no: DF.Text | None
 		target_warehouse: DF.Link | None
@@ -56,21 +58,28 @@ class PackedItem(Document):
 	pass
 
 
-def make_packing_list(doc):
-	"Make/Update packing list for Product Bundle Item."
+def make_packing_list(doc, order_packed_items=None):
+	"""Make/Update packing list for Product Bundle Item.
+
+	order_packed_items: a Sales Order's own packed rows by order row, to keep their qty on Update Items."""
 	if doc.get("_action") and doc._action == "update_after_submit":
 		return
 
 	parent_items_price, reset = {}, False
-	set_price_from_children = frappe.db.get_single_value("Selling Settings", "editable_bundle_item_rates")
+	# a return keeps its original's rates
+	set_price_from_children = not doc.get("return_against") and frappe.db.get_single_value(
+		"Selling Settings", "editable_bundle_item_rates"
+	)
 
 	stale_packed_items_table = get_indexed_packed_items_table(doc)
+	if order_packed_items is None:
+		order_packed_items = get_order_packed_items(doc)
 
 	reset = reset_packing_list(doc)
 
 	for item_row in doc.get("items"):
 		if is_product_bundle(item_row.item_code):
-			for bundle_item in get_product_bundle_items(item_row.item_code):
+			for bundle_item, so_packed_item in get_bundle_components(doc, item_row, order_packed_items):
 				pi_row = add_packed_item_row(
 					doc=doc,
 					packing_item=bundle_item,
@@ -79,20 +88,53 @@ def make_packing_list(doc):
 					reset=reset,
 				)
 				item_data = get_packed_item_details(bundle_item.item_code, doc.company)
-				update_packed_item_basic_data(item_row, pi_row, bundle_item, item_data)
+				update_packed_item_basic_data(item_row, pi_row, bundle_item, item_data, so_packed_item)
 				update_packed_item_stock_data(item_row, pi_row, bundle_item, item_data, doc)
 				update_packed_item_price_data(pi_row, item_data, doc)
 
 				if item_row.get("against_pick_list"):
-					update_packed_item_with_pick_list_info(item_row, pi_row)
+					update_packed_item_with_pick_list_info(item_row, pi_row, so_packed_item)
 
 				update_packed_item_from_cancelled_doc(item_row, bundle_item, pi_row, doc)
 
-				if set_price_from_children:  # create/update bundle item wise price dict
+				# a zero qty row has no component amount to price it from
+				if set_price_from_children and item_row.qty:
 					update_product_bundle_rate(parent_items_price, pi_row, item_row)
 
 	if parent_items_price:
 		set_product_bundle_rate_amount(doc, parent_items_price)  # set price in bundle item
+
+
+def get_bundle_components(doc, item_row, order_packed_items):
+	"""Components of ``item_row``'s bundle, each with the order's packed row it delivers."""
+	order_row = item_row.name if doc.doctype == "Sales Order" else get_order_row(doc, item_row)
+	so_packed_items = list(order_packed_items.get(order_row, []))
+	for bundle_item in get_product_bundle_items(item_row.item_code):
+		yield (
+			bundle_item,
+			pop_order_packed_item(so_packed_items, item_row.item_code, bundle_item.item_code),
+		)
+
+
+def get_kept_packed_items(doc):
+	"""Yield (packed row, bundle row, stock qty per bundle unit) for each packed row of the last
+	build that make_packing_list keeps for the bundle rows as they are now."""
+	packed_items_table = get_indexed_packed_items_table(doc)
+	order_packed_items = get_order_packed_items(doc)
+	# only a bundle row that has packed rows can keep one
+	parent_items = {row.parent_item for row in doc.get("packed_items")}
+	for item_row in doc.get("items"):
+		if item_row.item_code not in parent_items:
+			continue
+
+		for bundle_item, so_packed_item in get_bundle_components(doc, item_row, order_packed_items):
+			if stale_rows := get_stale_packed_rows(doc, item_row, bundle_item, packed_items_table):
+				packed_row = stale_rows.pop(0)
+				yield (
+					packed_row,
+					item_row,
+					get_component_stock_qty_per_unit(bundle_item, packed_row.uom, so_packed_item),
+				)
 
 
 def is_product_bundle(item_code: str) -> bool:
@@ -102,19 +144,33 @@ def is_product_bundle(item_code: str) -> bool:
 def get_indexed_packed_items_table(doc):
 	"""
 	Create dict from stale packed items table like:
-	{(Parent Item 1, Bundle Item 1, ae4b5678): {...}, (key): {value}}
+	{(Parent Item 1, Bundle Item 1, ae4b5678): [{...}], (key): [{value}]}
 
-	Use: to quickly retrieve/check if row existed in table instead of looping n times
+	Use: to quickly retrieve/check if row existed in table instead of looping n times.
+	A component repeated on a bundle shares one key, so rows are kept as a list and
+	consumed per occurrence rather than collapsed onto a single row.
+
+	A new doc (e.g. mapped) has no link to its item rows yet, so its packed rows are
+	consumed in order per parent item and component. This is only safe if the item rows
+	need exactly these rows, e.g. no item row was removed after mapping.
 	"""
 	indexed_table = {}
 	for packed_item in doc.get("packed_items"):
 		key = (
 			packed_item.parent_item,
 			packed_item.item_code,
-			packed_item.idx if doc.is_new() else packed_item.parent_detail_docname,
+			None if doc.is_new() else packed_item.parent_detail_docname,
 		)
 
-		indexed_table[key] = packed_item
+		indexed_table.setdefault(key, []).append(packed_item)
+
+	if doc.is_new():
+		needed_counts = Counter(
+			(item_row.item_code, bundle_item.item_code, None)
+			for item_row in doc.get("items")
+			for bundle_item in get_product_bundle_items(item_row.item_code)
+		)
+		indexed_table = {key: rows for key, rows in indexed_table.items() if len(rows) == needed_counts[key]}
 
 	return indexed_table
 
@@ -173,22 +229,35 @@ def add_packed_item_row(doc, packing_item, main_item_row, packed_items_table, re
 	"""
 	exists, pi_row = False, {}
 
-	# check if row already exists in packed items table
-	key = (
-		main_item_row.item_code,
-		packing_item.item_code,
-		main_item_row.idx if doc.is_new() else main_item_row.name,
-	)
-	if packed_items_table.get(key):
-		pi_row, exists = packed_items_table.get(key), True
+	# a component repeated on the bundle shares one key; consume stale rows in order so
+	# each occurrence keeps its own packed row instead of overwriting a single one
+	if stale_rows := get_stale_packed_rows(doc, main_item_row, packing_item, packed_items_table):
+		pi_row, exists = stale_rows.pop(0), True
 
 	if not exists:
 		pi_row = doc.append("packed_items", {})
 	elif reset:  # add row if row exists but table is reset
-		pi_row.idx, pi_row.name = None, None
+		pi_row.idx = None
+		if doc.is_new():
+			pi_row.name = None
 		pi_row = doc.append("packed_items", pi_row)
 
 	return pi_row
+
+
+def set_incoming_rate_from_bundle(row, bundle):
+	"""Rate of the serial or batch nos picked on submit; validate looked it up before they were picked."""
+	row.db_set("incoming_rate", flt(bundle.avg_rate, row.precision("incoming_rate")))
+
+
+def get_stale_packed_rows(doc, main_item_row, packing_item, packed_items_table):
+	"""Rows of the packed items table before save that ``main_item_row``'s component can reuse."""
+	key = (
+		main_item_row.item_code,
+		packing_item.item_code,
+		None if doc.is_new() else main_item_row.name,
+	)
+	return packed_items_table.get(key)
 
 
 def get_packed_item_details(item_code, company):
@@ -211,18 +280,107 @@ def get_packed_item_details(item_code, company):
 	return query.run(as_dict=True)[0]
 
 
-def update_packed_item_basic_data(main_item_row, pi_row, packing_item, item_data):
+def update_packed_item_basic_data(main_item_row, pi_row, packing_item, item_data, so_packed_item=None):
 	pi_row.parent_item = main_item_row.item_code
 	pi_row.parent_detail_docname = main_item_row.name
 	pi_row.item_code = packing_item.item_code
 	pi_row.item_name = item_data.item_name
 	pi_row.uom = item_data.stock_uom
-	pi_row.qty = flt(packing_item.qty) * flt(main_item_row.stock_qty)
+	pi_row.qty = flt(
+		get_component_stock_qty_per_unit(packing_item, item_data.stock_uom, so_packed_item)
+		* flt(main_item_row.stock_qty),
+		pi_row.precision("qty"),
+	)
 	pi_row.conversion_factor = main_item_row.conversion_factor
 	pi_row.delivered_by_supplier = main_item_row.get("delivered_by_supplier")
 
 	if not pi_row.description:
 		pi_row.description = packing_item.get("description")
+
+
+def get_component_stock_qty_per_unit(packing_item, stock_uom, so_packed_item=None):
+	"""Component stock qty per bundle stock unit; a Sales Order's packed row keeps the qty it was ordered with."""
+	# component qty is in the bundle row's UOM; convert to stock qty
+	qty_per_unit = flt(packing_item.qty) * get_component_conversion_factor(packing_item, stock_uom)
+	return get_ordered_qty_per_unit(qty_per_unit, so_packed_item)
+
+
+def get_ordered_qty_per_unit(qty_per_unit, so_packed_item=None):
+	"""``qty_per_unit``, or the order's own ratio if the conversion changed after the order was packed."""
+	# the order's ratio comes from its rounded packed qty, so use it only once the conversion has changed
+	if so_packed_item and so_packed_item.qty_per_unit:
+		ordered_qty = flt(
+			qty_per_unit * flt(so_packed_item.order_stock_qty), frappe.get_precision("Packed Item", "qty")
+		)
+		if ordered_qty != flt(so_packed_item.qty):
+			return so_packed_item.qty_per_unit
+
+	return qty_per_unit
+
+
+def get_order_packed_items(doc) -> dict:
+	"""Packed rows of the rows this document is made from, by that row in idx order:
+	the returned document's for a return, else the Sales Order's."""
+	return get_packed_items_of_order_rows(
+		{row for item in doc.get("items") if (row := get_order_row(doc, item))},
+		doc.doctype if doc.get("is_return") else "Sales Order",
+	)
+
+
+def get_order_row(doc, item_row):
+	"""Row whose packed rows ``item_row`` keeps the qty of."""
+	if not doc.get("is_return"):
+		return item_row.get("so_detail")
+	return item_row.get(
+		"dn_detail" if doc.doctype == "Delivery Note" else frappe.scrub(doc.doctype) + "_item"
+	)
+
+
+def get_packed_items_of_order_rows(order_rows, doctype="Sales Order") -> dict:
+	"""Packed rows of the given rows of ``doctype``, by row in idx order."""
+	if not order_rows:
+		return {}
+
+	packed_item = frappe.qb.DocType("Packed Item")
+	order_item = frappe.qb.DocType(f"{doctype} Item")
+	rows = (
+		frappe.qb.from_(packed_item)
+		.join(order_item)
+		.on(order_item.name == packed_item.parent_detail_docname)
+		.select(
+			packed_item.name,
+			packed_item.parent_detail_docname,
+			packed_item.parent_item,
+			packed_item.item_code,
+			packed_item.qty,
+			packed_item.picked_qty,
+			order_item.stock_qty.as_("order_stock_qty"),
+		)
+		.where((packed_item.parenttype == doctype) & packed_item.parent_detail_docname.isin(list(order_rows)))
+		.orderby(packed_item.idx)
+		.run(as_dict=True)
+	)
+
+	order_packed_items = {}
+	for row in rows:
+		row.qty_per_unit = flt(row.qty) / flt(row.order_stock_qty) if flt(row.order_stock_qty) else 0
+		order_packed_items.setdefault(row.parent_detail_docname, []).append(row)
+
+	return order_packed_items
+
+
+def pop_order_packed_item(so_packed_items, parent_item, item_code):
+	"""Take the order's packed row of a component; a component repeated in the bundle takes the next one."""
+	for idx, row in enumerate(so_packed_items):
+		if row.parent_item == parent_item and row.item_code == item_code:
+			return so_packed_items.pop(idx)
+
+
+def get_component_conversion_factor(packing_item, stock_uom):
+	uom = packing_item.get("uom")
+	if not uom or uom == stock_uom:
+		return 1.0
+	return flt(get_conversion_factor(packing_item.item_code, uom).get("conversion_factor")) or 1.0
 
 
 def update_packed_item_stock_data(main_item_row, pi_row, packing_item, item_data, doc):
@@ -244,26 +402,74 @@ def update_packed_item_stock_data(main_item_row, pi_row, packing_item, item_data
 	pi_row.use_serial_batch_fields = frappe.db.get_single_value("Stock Settings", "use_serial_batch_fields")
 
 
-def update_packed_item_with_pick_list_info(main_item_row, pi_row):
-	pl_row = frappe.db.get_value(
+def update_packed_item_with_pick_list_info(main_item_row, pi_row, so_packed_item=None):
+	from erpnext.stock.doctype.serial_no.serial_no import get_serial_nos
+
+	filters = {
+		"item_code": pi_row.item_code,
+		"sales_order": main_item_row.get("against_sales_order"),
+		"sales_order_item": main_item_row.get("so_detail"),
+		"parent": main_item_row.against_pick_list,
+	}
+	# a component repeated on the bundle has a pick list row per packed row
+	if so_packed_item:
+		filters["product_bundle_item"] = so_packed_item.name
+
+	pl_rows = frappe.get_all(
 		"Pick List Item",
-		{
-			"item_code": pi_row.item_code,
-			"sales_order": main_item_row.get("against_sales_order"),
-			"sales_order_item": main_item_row.get("so_detail"),
-			"parent": main_item_row.against_pick_list,
-		},
-		["warehouse", "batch_no", "serial_no"],
-		as_dict=True,
+		filters,
+		["name", "item_code", "warehouse", "batch_no", "serial_no", "picked_qty", "delivered_qty"],
 		order_by="qty desc",
 	)
 
-	if not pl_row:
+	if not pl_rows:
 		return
+
+	# a component picked from several warehouses moves on to the rows not delivered yet
+	precision = frappe.get_precision("Pick List Item", "delivered_qty")
+	pending_rows = [row for row in pl_rows if flt(row.picked_qty - row.delivered_qty, precision) > 0]
+	pending_rows = pending_rows or pl_rows
+	# kept serial nos stay on the pick list row they were mapped from
+	kept_serial_nos = {number.lower() for number in get_serial_nos(pi_row.serial_no)}
+	pl_row = next(
+		(
+			row
+			for row in pending_rows
+			if kept_serial_nos & {number.lower() for number in get_serial_nos(row.serial_no)}
+		),
+		pending_rows[0],
+	)
 
 	pi_row.warehouse = pl_row.warehouse
 	pi_row.batch_no = pl_row.batch_no
-	pi_row.serial_no = pl_row.serial_no
+	pi_row.serial_no = get_packed_serial_nos(main_item_row, pi_row, pl_row)
+
+
+def get_packed_serial_nos(main_item_row, pi_row, pl_row):
+	"""Serial nos kept on the packed row, topped up from the pick list row, up to the packed qty."""
+	from erpnext.stock.doctype.pick_list.pick_list import get_pending_serial_nos
+	from erpnext.stock.doctype.serial_no.serial_no import get_serial_nos
+
+	serial_nos = get_serial_nos(pi_row.serial_no)
+	qty = cint(pi_row.qty)
+	if len(serial_nos) < qty and pl_row.serial_no:
+		delivered = (
+			get_delivered_component_serial_nos(main_item_row, pl_row) if pl_row.delivered_qty else set()
+		)
+		kept = {number.lower() for number in serial_nos}
+		pending = get_serial_nos(get_pending_serial_nos(pl_row, {pl_row.name: delivered}))
+		serial_nos += [number for number in pending if number.lower() not in kept]
+
+	return "\n".join(serial_nos[:qty])
+
+
+def get_delivered_component_serial_nos(main_item_row, pl_row):
+	"""Lower-cased serial nos that submitted deliveries of the pick list took from a component location."""
+	from erpnext.stock.doctype.pick_list.pick_list import get_delivered_bundle_component_qty
+
+	so_detail = main_item_row.get("so_detail")
+	delivered_serial_nos = get_delivered_bundle_component_qty(main_item_row.against_pick_list, {so_detail})[1]
+	return delivered_serial_nos[(so_detail, pl_row.item_code, pl_row.warehouse, pl_row.batch_no or "")]
 
 
 def update_packed_item_price_data(pi_row, item_data, doc):
@@ -334,7 +540,8 @@ def update_product_bundle_rate(parent_items_price, pi_row, item_row):
 	if not rate:
 		parent_items_price[key] = 0.0
 
-	parent_items_price[key] += flt((pi_row.rate * pi_row.qty) / item_row.stock_qty)
+	# the row's rate is per its own UOM, so divide by its qty, not its stock qty
+	parent_items_price[key] += flt((pi_row.rate * pi_row.qty) / item_row.qty)
 
 
 def set_product_bundle_rate_amount(doc, parent_items_price):
@@ -367,7 +574,8 @@ def get_items_from_product_bundle(row):
 		row.update(
 			{
 				"item_code": item.item_code,
-				"qty": flt(row["quantity"]) * flt(item.qty),
+				# convert the component's bundle-row UOM to stock qty, as packing does
+				"qty": flt(row["quantity"]) * flt(item.qty) * get_component_conversion_factor(item, None),
 				"conversion_rate": 1,
 				"currency": frappe.defaults.get_defaults().currency,
 			}

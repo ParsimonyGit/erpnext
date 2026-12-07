@@ -7,11 +7,24 @@ from frappe.utils import today
 
 from erpnext.accounts.doctype.payment_entry.test_payment_entry import create_payment_entry
 from erpnext.accounts.doctype.sales_invoice.test_sales_invoice import create_sales_invoice
+from erpnext.accounts.doctype.unreconcile_payment.unreconcile_payment import (
+	create_unreconcile_doc_for_selection,
+)
 from erpnext.accounts.party import get_party_account
 from erpnext.accounts.test.accounts_mixin import AccountsTestMixin
 from erpnext.buying.doctype.purchase_order.test_purchase_order import create_purchase_order
 from erpnext.selling.doctype.sales_order.sales_order import make_sales_invoice
 from erpnext.selling.doctype.sales_order.test_sales_order import make_sales_order
+from erpnext.tests.permission_test_utils import (
+	OTHER_COMPANY,
+	as_user,
+	assert_refused,
+	assert_refused_for_names,
+	assert_refused_without,
+	disable_mandatory_accounting_dimensions,
+	make_company_fenced_user,
+	make_fenced_user,
+)
 
 
 class TestUnreconcilePayment(AccountsTestMixin, FrappeTestCase):
@@ -487,6 +500,64 @@ class TestUnreconcilePayment(AccountsTestMixin, FrappeTestCase):
 
 		self.disable_advance_as_liability()
 
+	def test_08_adv_from_so_to_invoice_without_advance_account(self):
+		so = self.create_sales_order()
+		pe = self.create_payment_entry()
+		pe.paid_amount = 1000
+		pe.append(
+			"references",
+			{"reference_doctype": so.doctype, "reference_name": so.name, "allocated_amount": 1000},
+		)
+		pe.save().submit()
+
+		so.reload()
+		self.assertEqual(so.advance_paid, 1000)
+
+		si = make_sales_invoice(so.name)
+		si.insert().submit()
+
+		pr = frappe.get_doc(
+			{
+				"doctype": "Payment Reconciliation",
+				"company": self.company,
+				"party_type": "Customer",
+				"party": so.customer,
+				"receivable_payable_account": get_party_account("Customer", so.customer, so.company),
+			}
+		)
+		pr.get_unreconciled_entries()
+		invoices = [x.as_dict() for x in pr.get("invoices")]
+		payments = [x.as_dict() for x in pr.get("payments")]
+		pr.allocate_entries(frappe._dict({"invoices": invoices, "payments": payments}))
+		pr.reconcile()
+
+		so.reload()
+		self.assertEqual(so.advance_paid, 1000)
+
+		unreconcile = frappe.get_doc(
+			{
+				"doctype": "Unreconcile Payment",
+				"company": self.company,
+				"voucher_type": pe.doctype,
+				"voucher_no": pe.name,
+			}
+		)
+		unreconcile.add_references()
+		unreconcile.allocations = [x for x in unreconcile.allocations if x.reference_name == si.name]
+		unreconcile.save().submit()
+
+		pe.reload()
+		so.reload()
+		self.assertEqual(len(pe.references), 0)
+		self.assertEqual(pe.unallocated_amount, 1000)
+		self.assertEqual(so.advance_paid, 0)
+		self.assertFalse(
+			frappe.db.exists(
+				"Advance Payment Ledger Entry",
+				{"voucher_no": pe.name, "against_voucher_no": so.name, "delinked": 0},
+			)
+		)
+
 	def test_unreconcile_advance_from_journal_entry(self):
 		po = create_purchase_order(
 			company=self.company,
@@ -539,3 +610,162 @@ class TestUnreconcilePayment(AccountsTestMixin, FrappeTestCase):
 
 		po.reload()
 		self.assertEqual(po.advance_paid, 0)
+
+	def test_reference_count_needs_voucher_read(self):
+		from erpnext.accounts.doctype.unreconcile_payment.unreconcile_payment import doc_has_references
+
+		si = self.create_sales_invoice()
+		pe = self.create_payment_entry()
+		pe.append(
+			"references",
+			{"reference_doctype": si.doctype, "reference_name": si.name, "allocated_amount": 100},
+		)
+		pe.save().submit()
+
+		inside = make_company_fenced_user("unrec-count@example.com", ["Accounts User"], self.company)
+		with as_user(inside):
+			self.assertEqual(doc_has_references(si.doctype, si.name), 1)
+			self.assertRaises(frappe.ValidationError, doc_has_references, si.doctype, "")
+
+		outside = make_company_fenced_user("unrec-count@example.com", ["Accounts User"], "_Test Company 1")
+		with as_user(outside):
+			self.assertRaises(frappe.PermissionError, doc_has_references, si.doctype, si.name)
+
+	def test_unreconcile_document_fences_the_vouchers(self):
+		si = self.create_sales_invoice()
+		unpaid_si = self.create_sales_invoice()
+		pe = self.create_payment_entry()
+		pe.append(
+			"references",
+			{"reference_doctype": si.doctype, "reference_name": si.name, "allocated_amount": 100},
+		)
+		pe.save().submit()
+
+		def unreconcile(company, voucher_no, reference_name):
+			doc = frappe.new_doc("Unreconcile Payment")
+			doc.company = company
+			doc.voucher_type = pe.doctype
+			doc.voucher_no = voucher_no
+			doc.append(
+				"allocations",
+				{
+					"reference_doctype": si.doctype,
+					"reference_name": reference_name,
+					"account": self.cash,
+					"party": "_Test Missing Party",
+				},
+			)
+			doc.insert()
+			doc.submit()
+			return doc
+
+		outside = make_company_fenced_user("unrec-doc@example.com", ["Accounts User"], "_Test Company 1")
+		with as_user(outside):
+			assert_refused(self, unreconcile, "_Test Company 1", pe.name, si.name)
+			assert_refused(self, unreconcile, "_Test Company 1", "", si.name)
+		self.assertEqual(si.reload().outstanding_amount, 0)
+
+		inside = make_company_fenced_user("unrec-doc@example.com", ["Accounts User"], self.company)
+		with as_user(inside):
+			self.assertRaises(frappe.ValidationError, unreconcile, self.company, pe.name, unpaid_si.name)
+			doc = unreconcile(self.company, pe.name, si.name)
+
+		row = doc.allocations[0]
+		self.assertEqual((row.account, row.party_type, row.party), (self.debit_to, "Customer", self.customer))
+		self.assertEqual(si.reload().outstanding_amount, 100)
+		self.assertEqual(pe.reload().unallocated_amount, 200)
+
+
+class TestUnreconcilePaymentPermissions(AccountsTestMixin, FrappeTestCase):
+	def setUp(self):
+		disable_mandatory_accounting_dimensions()
+		self.create_company()
+		self.create_customer()
+		self.create_item()
+		self.clear_old_entries()
+		self.invoice = create_sales_invoice(
+			item=self.item,
+			company=self.company,
+			customer=self.customer,
+			debit_to=self.debit_to,
+			posting_date=today(),
+			parent_cost_center=self.cost_center,
+			cost_center=self.cost_center,
+			rate=100,
+			price_list_rate=100,
+		)
+		payment = create_payment_entry(
+			company=self.company,
+			payment_type="Receive",
+			party_type="Customer",
+			party=self.customer,
+			paid_from=self.debit_to,
+			paid_to=self.cash,
+			paid_amount=100,
+			save=True,
+		)
+		payment.append(
+			"references",
+			{
+				"reference_doctype": "Sales Invoice",
+				"reference_name": self.invoice.name,
+				"allocated_amount": 100,
+			},
+		)
+		payment.save().submit()
+		self.payment = payment.name
+
+	def tearDown(self):
+		frappe.db.rollback()
+
+	def selection_kwargs(self, voucher_no, voucher_type="Payment Entry"):
+		return {
+			"selections": frappe.as_json(
+				[
+					{
+						"company": self.company,
+						"voucher_type": voucher_type,
+						"voucher_no": voucher_no,
+						"against_voucher_type": "Sales Invoice",
+						"against_voucher_no": self.invoice.name,
+					}
+				]
+			)
+		}
+
+	def test_unreconcile_refuses_a_voucher_outside_the_company_fence(self):
+		fenced = make_company_fenced_user(
+			"unreconcile-fenced@example.com", ["Accounts Manager"], OTHER_COMPANY
+		)
+		with as_user(fenced):
+			assert_refused_for_names(
+				self,
+				create_unreconcile_doc_for_selection,
+				self.selection_kwargs,
+				[self.payment],
+				caller_supplied=True,
+			)
+			assert_refused_without(
+				self,
+				["linked to", "'_Test Company'"],
+				create_unreconcile_doc_for_selection,
+				**self.selection_kwargs(self.payment),
+			)
+
+	def test_unreconcile_refuses_voucher_types_it_cannot_unreconcile(self):
+		user = make_fenced_user("unreconcile-type@example.com", ["Accounts Manager"])
+		with as_user(user):
+			self.assertRaises(
+				frappe.ValidationError,
+				create_unreconcile_doc_for_selection,
+				**self.selection_kwargs(self.invoice.name, "Sales Invoice"),
+			)
+		self.assertFalse(frappe.db.exists("Unreconcile Payment", {"voucher_no": self.invoice.name}))
+
+	def test_unreconcile_allows_a_user_inside_the_company_fence(self):
+		fenced = make_company_fenced_user(
+			"unreconcile-in-fence@example.com", ["Accounts Manager"], self.company
+		)
+		with as_user(fenced):
+			create_unreconcile_doc_for_selection(**self.selection_kwargs(self.payment))
+		self.assertTrue(frappe.db.exists("Unreconcile Payment", {"voucher_no": self.payment, "docstatus": 1}))

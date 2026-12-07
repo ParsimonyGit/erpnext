@@ -44,6 +44,7 @@ erpnext.accounts.SalesInvoiceController = class SalesInvoiceController extends (
 			"Serial and Batch Bundle",
 			"Bank Transaction",
 			"Packing Slip",
+			"Quality Inspection",
 		];
 
 		if (!this.frm.doc.__islocal && !this.frm.doc.customer && this.frm.doc.debit_to) {
@@ -106,12 +107,15 @@ erpnext.accounts.SalesInvoiceController = class SalesInvoiceController extends (
 				return item.is_delivered_by_supplier ? true : false;
 			});
 
-			if (doc.outstanding_amount >= 0 || Math.abs(flt(doc.outstanding_amount)) < flt(doc.grand_total)) {
+			if (
+				frappe.model.can_create("Sales Invoice") &&
+				(doc.outstanding_amount >= 0 || Math.abs(flt(doc.outstanding_amount)) < flt(doc.grand_total))
+			) {
 				cur_frm.add_custom_button(__("Return / Credit Note"), this.make_sales_return, __("Create"));
 				cur_frm.page.set_inner_btn_group_as_primary(__("Create"));
 			}
 
-			if (cint(doc.update_stock) != 1) {
+			if (cint(doc.update_stock) != 1 && frappe.model.can_create("Delivery Note")) {
 				// show Make Delivery Note button only if Sales Invoice is not created from Delivery Note
 				var from_delivery_note = false;
 				from_delivery_note = cur_frm.doc.items.some(function (item) {
@@ -140,27 +144,29 @@ erpnext.accounts.SalesInvoiceController = class SalesInvoiceController extends (
 					this.frm.add_custom_button(
 						__("Payment Request"),
 						function () {
-							me.make_payment_request_with_schedule();
+							me.make_payment_request();
 						},
 						__("Create")
 					);
 				}
-				this.frm.add_custom_button(
-					__("Invoice Discounting"),
-					this.make_invoice_discounting.bind(this),
-					__("Create")
-				);
+				if (frappe.model.can_create("Invoice Discounting")) {
+					this.frm.add_custom_button(
+						__("Invoice Discounting"),
+						this.make_invoice_discounting.bind(this),
+						__("Create")
+					);
+				}
 
-				const payment_is_overdue = doc.payment_schedule
-					.map((row) => Date.parse(row.due_date) < Date.now())
-					.reduce((prev, current) => prev || current, false);
+				const payment_is_overdue =
+					doc.payment_schedule.some((row) => Date.parse(row.due_date) < Date.now()) ||
+					(doc.is_opening === "Yes" && Date.parse(doc.due_date) < Date.now());
 
-				if (payment_is_overdue) {
+				if (payment_is_overdue && frappe.model.can_create("Dunning")) {
 					this.frm.add_custom_button(__("Dunning"), this.make_dunning.bind(this), __("Create"));
 				}
 			}
 
-			if (doc.docstatus === 1) {
+			if (doc.docstatus === 1 && frappe.model.can_create("Maintenance Schedule")) {
 				cur_frm.add_custom_button(
 					__("Maintenance Schedule"),
 					this.make_maintenance_schedule.bind(this),
@@ -171,22 +177,15 @@ erpnext.accounts.SalesInvoiceController = class SalesInvoiceController extends (
 		this.toggle_get_items();
 
 		this.set_default_print_format();
-		if (doc.docstatus == 1 && !doc.inter_company_invoice_reference) {
-			let internal = me.frm.doc.is_internal_customer;
-			if (internal) {
-				let button_label =
-					me.frm.doc.company === me.frm.doc.represents_company
-						? "Internal Purchase Invoice"
-						: "Inter Company Purchase Invoice";
+		if (doc.docstatus == 1 && doc.is_internal_customer) {
+			let button_label =
+				doc.company === doc.represents_company
+					? __("Internal Purchase Invoice")
+					: __("Inter Company Purchase Invoice");
 
-				me.frm.add_custom_button(
-					button_label,
-					function () {
-						me.make_inter_company_invoice();
-					},
-					__("Create")
-				);
-			}
+			this.add_inter_company_button(button_label, "Purchase Invoice", "sales_invoice_item", () =>
+				this.make_inter_company_invoice()
+			);
 		}
 
 		erpnext.accounts.unreconcile_payment.add_unreconcile_btn(me.frm);
@@ -323,8 +322,7 @@ erpnext.accounts.SalesInvoiceController = class SalesInvoiceController extends (
 							default: me.frm.doc.project,
 						},
 					],
-					primary_action: function () {
-						const data = d.get_values();
+					primary_action: function (data) {
 						me.frm.events.add_timesheet_data(me.frm, {
 							from_time: data.from_time,
 							to_time: data.to_time,
@@ -356,9 +354,10 @@ erpnext.accounts.SalesInvoiceController = class SalesInvoiceController extends (
 					get_query_filters: {
 						docstatus: 1,
 						status: ["not in", ["Closed", "On Hold"]],
-						per_billed: ["<", 99.99],
 						company: me.frm.doc.company,
 					},
+					get_query_method:
+						"erpnext.selling.doctype.sales_order.sales_order.get_potentially_billable_sales_orders",
 					allow_child_item_selection: true,
 					child_fieldname: "items",
 					child_columns: ["item_code", "item_name", "qty", "amount", "billed_amt"],
@@ -388,7 +387,7 @@ erpnext.accounts.SalesInvoiceController = class SalesInvoiceController extends (
 					],
 					get_query_filters: {
 						docstatus: 1,
-						status: ["!=", "Lost"],
+						status: ["not in", ["Lost", "Expired"]],
 						company: me.frm.doc.company,
 					},
 					allow_child_item_selection: true,
@@ -521,18 +520,12 @@ erpnext.accounts.SalesInvoiceController = class SalesInvoiceController extends (
 
 	write_off_outstanding_amount_automatically() {
 		if (cint(this.frm.doc.write_off_outstanding_amount_automatically)) {
-			frappe.model.round_floats_in(this.frm.doc, ["grand_total", "paid_amount"]);
-			// this will make outstanding amount 0
-			this.frm.set_value(
-				"write_off_amount",
-				flt(
-					this.frm.doc.grand_total - this.frm.doc.paid_amount - this.frm.doc.total_advance,
-					precision("write_off_amount")
-				)
-			);
+			this.frm.doc.write_off_amount = 0;
+			this.frm.doc.base_write_off_amount = 0;
 		}
 
 		this.calculate_outstanding_amount(false);
+		this.calculate_write_off_amount();
 		this.frm.refresh_fields();
 	}
 
@@ -679,7 +672,9 @@ erpnext.accounts.SalesInvoiceController = class SalesInvoiceController extends (
 			this.frm.doc.is_cash_or_non_trade_discount
 		);
 
-		if (!this.frm.doc.is_cash_or_non_trade_discount) {
+		if (this.frm.doc.is_cash_or_non_trade_discount) {
+			this.clear_mapped_discounts();
+		} else {
 			this.frm.set_value("additional_discount_account", "");
 		}
 

@@ -7,6 +7,7 @@ from frappe import _
 from frappe.utils import flt, getdate
 from pypika import Tuple
 
+from erpnext.accounts.report.utils import validate_mandatory_date_range
 from erpnext.accounts.utils import get_currency_precision
 
 
@@ -33,9 +34,7 @@ def execute(filters=None):
 
 def validate_filters(filters):
 	"""Validate if dates are properly set"""
-	filters = frappe._dict(filters or {})
-	if filters.from_date > filters.to_date:
-		frappe.throw(_("From Date must be before To Date"))
+	validate_mandatory_date_range(filters or {})
 
 
 def get_result(filters, tds_accounts, tax_category_map, net_total_map):
@@ -140,10 +139,23 @@ def get_result(filters, tds_accounts, tax_category_map, net_total_map):
 					entries[key]["tax_amount"] += tax_amount
 				else:
 					entries[key] = row
-	out = list(entries.values())
+	out = remove_rows_of_restricted_parties(list(entries.values()), filters.get("party_type"))
 	out.sort(key=lambda x: (x["tax_withholding_category"], x["transaction_date"], x["ref_no"]))
 
 	return out
+
+
+def remove_rows_of_restricted_parties(rows: list[dict], party_type: str | None) -> list[dict]:
+	"""Keep only rows whose Customer or Supplier the user can read."""
+	permitted = get_permitted_parties(party_type, {row["party"] for row in rows if row["party"]})
+	return [row for row in rows if not row["party"] or row["party"] in permitted]
+
+
+def get_permitted_parties(party_type: str | None, parties: set[str]) -> set[str]:
+	if not parties or not party_type or not frappe.has_permission(party_type, "read"):
+		return set()
+
+	return set(frappe.get_list(party_type, filters={"name": ["in", list(parties)]}, pluck="name"))
 
 
 def get_party_pan_map(party_type, party_names):
@@ -300,7 +312,12 @@ def get_columns(filters):
 				"fieldtype": "Float",
 				"width": 170,
 			},
-			{"label": _("Transaction Type"), "fieldname": "transaction_type", "width": 130},
+			{
+				"label": _("Transaction Type"),
+				"fieldname": "transaction_type",
+				"fieldtype": "Select",
+				"width": 130,
+			},
 			{
 				"label": _("Reference No."),
 				"fieldname": "ref_no",

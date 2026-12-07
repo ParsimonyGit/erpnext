@@ -4,11 +4,15 @@
 
 import frappe
 from frappe.tests.utils import FrappeTestCase
-from frappe.utils import add_days, flt, now_datetime, nowdate
+from frappe.utils import add_days, flt, getdate, now_datetime, nowdate
 
 import erpnext
+from erpnext.setup.doctype.employee.test_employee import make_employee
+from erpnext.stock.doctype.delivery_note.delivery_note import make_delivery_trip
 from erpnext.stock.doctype.delivery_trip.delivery_trip import (
 	get_contact_and_address,
+	get_contact_display,
+	get_driver_email,
 	notify_customers,
 )
 from erpnext.tests.utils import create_test_contact_and_address
@@ -26,6 +30,7 @@ class TestDeliveryTrip(FrappeTestCase):
 		self.delivery_trip = create_delivery_trip(driver, address)
 
 	def tearDown(self):
+		frappe.db.rollback()
 		frappe.db.sql("delete from `tabDriver`")
 		frappe.db.sql("delete from `tabVehicle`")
 		frappe.db.sql("delete from `tabEmail Template`")
@@ -33,6 +38,7 @@ class TestDeliveryTrip(FrappeTestCase):
 		return super().tearDown()
 
 	def test_delivery_trip_notify_customers(self):
+		self.delivery_trip.submit()
 		notify_customers(delivery_trip=self.delivery_trip.name)
 		self.delivery_trip.load_from_db()
 		self.assertEqual(self.delivery_trip.email_notification_sent, 1)
@@ -76,6 +82,43 @@ class TestDeliveryTrip(FrappeTestCase):
 	def test_delivery_trip_status_draft(self):
 		self.assertEqual(self.delivery_trip.status, "Draft")
 
+	def test_unfit_driver_cannot_submit(self):
+		for status, expiry_date in (("Left", None), ("Suspended", None), ("Active", add_days(nowdate(), -1))):
+			with self.subTest(status=status, expiry_date=expiry_date):
+				frappe.db.set_value(
+					"Driver", self.delivery_trip.driver, {"status": status, "expiry_date": expiry_date}
+				)
+				with self.assertRaises(frappe.ValidationError):
+					self.delivery_trip.submit()
+				self.delivery_trip.reload()
+
+	def test_license_valid_on_departure_date_can_submit(self):
+		frappe.db.set_value(
+			"Driver", self.delivery_trip.driver, "expiry_date", getdate(self.delivery_trip.departure_time)
+		)
+		self.delivery_trip.submit()
+		self.assertEqual(self.delivery_trip.docstatus, 1)
+
+	def test_driver_email_respects_employee_access(self):
+		user = f"driver-{frappe.generate_hash(length=10)}@example.com"
+		employee = make_employee(user, company="_Test Company")
+		driver = self.delivery_trip.driver
+		frappe.db.set_value("Driver", driver, "employee", employee)
+		frappe.db.set_value(
+			"Employee", employee, {"company_email": None, "prefered_email": "private@example.com"}
+		)
+
+		reader = f"delivery-{frappe.generate_hash(length=10)}@example.com"
+		frappe.get_doc(
+			{"doctype": "User", "email": reader, "first_name": "Delivery", "send_welcome_email": 0}
+		).insert().add_roles("Delivery User")
+		with self.set_user(reader):
+			self.assertFalse(frappe.has_permission("Employee", "read", doc=employee))
+			self.assertEqual(get_driver_email(driver), {"email": None})
+		self.assertEqual(get_driver_email(driver), {"email": "private@example.com"})
+		frappe.db.set_value("Employee", employee, "company_email", user)
+		self.assertEqual(get_driver_email(driver), {"email": user})
+
 	def test_delivery_trip_status_scheduled(self):
 		self.delivery_trip.submit()
 		self.assertEqual(self.delivery_trip.status, "Scheduled")
@@ -99,6 +142,278 @@ class TestDeliveryTrip(FrappeTestCase):
 
 		self.delivery_trip.save()
 		self.assertEqual(self.delivery_trip.status, "Completed")
+
+	def map_delivery_note_onto_trip(self, existing_stop):
+		from erpnext.stock.doctype.delivery_note.test_delivery_note import create_delivery_note
+
+		delivery_note = create_delivery_note()
+		trip = frappe.new_doc("Delivery Trip")
+		trip.append("delivery_stops", existing_stop)
+
+		return delivery_note, make_delivery_trip(delivery_note.name, trip)
+
+	def test_mapping_drops_placeholder_stop(self):
+		delivery_note, trip = self.map_delivery_note_onto_trip({})
+
+		self.assertEqual(len(trip.delivery_stops), 1)
+		self.assertEqual(trip.delivery_stops[0].delivery_note, delivery_note.name)
+
+	def test_mapping_keeps_partially_filled_stop(self):
+		_, trip = self.map_delivery_note_onto_trip({"customer": "_Test Customer"})
+
+		self.assertEqual(len(trip.delivery_stops), 2)
+		self.assertIsNone(trip.delivery_stops[0].delivery_note)
+
+	def test_trip_made_from_delivery_note_gets_its_driver(self):
+		driver = create_driver()
+		delivery_note = self.make_delivery_note_with_address(driver=driver.name, driver_name=driver.full_name)
+
+		trip = make_delivery_trip(delivery_note.name)
+
+		self.assertEqual((trip.driver, trip.driver_name), (driver.name, driver.full_name))
+
+	def test_stop_without_address_throws_mandatory_error(self):
+		self.delivery_trip.append("delivery_stops", {"customer": "_Test Customer"})
+
+		self.assertRaises(frappe.MandatoryError, self.delivery_trip.save)
+
+	def make_delivery_note_with_address(self, **kwargs):
+		from erpnext.stock.doctype.delivery_note.test_delivery_note import create_delivery_note
+
+		delivery_note = create_delivery_note(do_not_submit=True)
+		delivery_note.shipping_address_name = get_contact_and_address(
+			"_Test Customer"
+		).shipping_address.parent
+		delivery_note.update(kwargs)
+		delivery_note.submit()
+		return delivery_note
+
+	def make_trip_for(self, *delivery_notes, submit=False):
+		trip = frappe.copy_doc(self.delivery_trip)
+		trip.delivery_stops = []
+		for name in delivery_notes:
+			trip = make_delivery_trip(name, trip)
+		trip.insert()
+		if submit:
+			trip.submit()
+		return trip
+
+	def test_delivery_note_stays_on_one_trip(self):
+		delivery_note = self.make_delivery_note_with_address()
+		trip = self.make_trip_for(delivery_note.name, submit=True)
+
+		self.assertRaises(frappe.ValidationError, self.make_trip_for, delivery_note.name)
+
+		frappe.db.set_value("Delivery Note", delivery_note.name, "lr_no", self.delivery_trip.name)
+		trip.cancel()
+		self.assertEqual(
+			frappe.db.get_value("Delivery Note", delivery_note.name, "lr_no"), self.delivery_trip.name
+		)
+
+	def test_delivery_note_of_another_company_is_refused(self):
+		delivery_note = self.make_delivery_note_with_address()
+		trip = frappe.copy_doc(self.delivery_trip)
+		trip.delivery_stops = []
+		trip = make_delivery_trip(delivery_note.name, trip)
+		trip.company = "_Test Company 1"
+
+		self.assertRaisesRegex(frappe.ValidationError, "do not belong to Company", trip.insert)
+
+	def test_trip_keeps_the_delivery_note_transport_details(self):
+		delivery_note = self.make_delivery_note_with_address(lr_no="LR-777", vehicle_no="MH12AB1234")
+		trip = self.make_trip_for(delivery_note.name, submit=True)
+
+		values = frappe.db.get_value(
+			"Delivery Note", delivery_note.name, ["lr_no", "vehicle_no", "driver"], as_dict=True
+		)
+		self.assertEqual(
+			(values.lr_no, values.vehicle_no, values.driver), ("LR-777", "MH12AB1234", trip.driver)
+		)
+
+		trip.cancel()
+		values = frappe.db.get_value(
+			"Delivery Note", delivery_note.name, ["lr_no", "vehicle_no", "driver"], as_dict=True
+		)
+		self.assertEqual((values.lr_no, values.vehicle_no, values.driver), ("LR-777", "MH12AB1234", None))
+
+	def make_delivery_user(self, role):
+		email = f"delivery-trip-{frappe.scrub(role)}@example.com"
+		if not frappe.db.exists("User", email):
+			frappe.get_doc(
+				{
+					"doctype": "User",
+					"email": email,
+					"first_name": role,
+					"send_welcome_email": 0,
+					"roles": [{"role": role}],
+				}
+			).insert(ignore_permissions=True)
+		return email
+
+	def test_delivery_roles_can_use_the_trip_form(self):
+		contact = get_contact_and_address("_Test Customer")
+		delivery_note = self.make_delivery_note_with_address()
+		self.addCleanup(frappe.set_user, "Administrator")
+
+		for role in ("Stock User", "Fulfillment User"):
+			frappe.set_user(self.make_delivery_user(role))
+			self.assertTrue(get_contact_display(contact.contact_person.parent))
+			self.assertIn("email", get_driver_email(self.delivery_trip.driver))
+
+		trip = frappe.copy_doc(self.delivery_trip)
+		trip.company = delivery_note.company
+		trip.delivery_stops = []
+		trip.append(
+			"delivery_stops",
+			{
+				"customer": "_Test Customer",
+				"address": contact.shipping_address.parent,
+				"delivery_note": delivery_note.name,
+			},
+		)
+		trip.insert()
+		trip.submit()
+		self.assertEqual(frappe.db.get_value("Delivery Note", delivery_note.name, "lr_no"), trip.name)
+
+	def test_contact_display_needs_delivery_trip_access(self):
+		contact = get_contact_and_address("_Test Customer").contact_person.parent
+		self.addCleanup(frappe.set_user, "Administrator")
+
+		frappe.set_user(self.make_delivery_user("Projects User"))
+		self.assertRaises(frappe.PermissionError, get_contact_display, contact)
+
+		frappe.set_user(self.make_delivery_user("Delivery User"))
+		self.assertIn("<b>", get_contact_display(contact))
+
+	def test_dispatch_mail_needs_delivery_note_access(self):
+		from unittest.mock import patch
+
+		delivery_note = self.make_delivery_note_with_address()
+		self.delivery_trip.company = delivery_note.company
+		self.delivery_trip.delivery_stops[0].delivery_note = delivery_note.name
+		self.delivery_trip.submit()
+		self.addCleanup(frappe.set_user, "Administrator")
+
+		with patch("frappe.sendmail") as sendmail:
+			frappe.set_user(self.make_delivery_user("Fulfillment User"))
+			self.assertRaises(frappe.PermissionError, notify_customers, self.delivery_trip.name)
+			self.assertFalse(sendmail.called)
+
+			frappe.set_user(self.make_delivery_user("Stock User"))
+			notify_customers(self.delivery_trip.name)
+			self.assertEqual(sendmail.call_count, 2)
+
+	def test_dispatch_mail_needs_access_to_every_delivery_note(self):
+		from unittest.mock import patch
+
+		from frappe.core.doctype.user_permission.test_user_permission import create_user
+		from frappe.permissions import add_user_permission
+
+		allowed, blocked = (self.make_delivery_note_with_address() for _ in range(2))
+		self.delivery_trip.company = allowed.company
+		self.delivery_trip.delivery_stops[0].delivery_note = allowed.name
+		self.delivery_trip.delivery_stops[1].delivery_note = blocked.name
+		self.delivery_trip.submit()
+		user = create_user("delivery-trip-one-note@example.com", "Stock User").name
+		add_user_permission("Delivery Note", allowed.name, user, applicable_for="Delivery Note")
+		self.addCleanup(frappe.set_user, "Administrator")
+
+		with patch("frappe.sendmail") as sendmail:
+			frappe.set_user(user)
+			self.assertTrue(frappe.has_permission("Delivery Note", "read", doc=allowed.name))
+			self.assertFalse(frappe.has_permission("Delivery Note", "read", doc=blocked.name))
+			self.assertRaises(frappe.PermissionError, notify_customers, self.delivery_trip.name)
+			self.assertFalse(sendmail.called)
+
+	def process_route_with_locks(self, locks):
+		from unittest.mock import patch
+
+		def get_directions(route, optimize):
+			legs = [
+				{
+					"end_location": {"lat": 1.0, "lng": 2.0},
+					"distance": {"value": 1000},
+					"duration": {"value": 600},
+				}
+				for _ in route[1:]
+			]
+			return {"legs": legs, "waypoint_order": list(range(len(route) - 2))}
+
+		for stop, locked in zip(self.delivery_trip.delivery_stops, locks, strict=True):
+			stop.locked = locked
+		self.delivery_trip.uom_conversion_factor = 1
+		with patch.object(type(self.delivery_trip), "get_directions", side_effect=get_directions):
+			self.delivery_trip.process_route(optimize=True)
+		return self.delivery_trip
+
+	def test_route_with_locks_estimates_every_stop(self):
+		trip = self.process_route_with_locks([0, 1])
+		self.assertTrue(trip.delivery_stops[1].estimated_arrival)
+		self.assertEqual(trip.delivery_stops[1].distance, 1000)
+
+	def test_route_with_locks_adds_up_the_total_distance(self):
+		self.assertEqual(self.process_route_with_locks([1, 0]).total_distance, 3000)
+
+	def get_route_error(self, error):
+		from unittest.mock import patch
+
+		frappe.db.set_single_value("Google Settings", "api_key", "AIzaTestRouteKey")
+		with patch("googlemaps.Client.directions", side_effect=error):
+			with self.assertRaises(frappe.ValidationError) as context:
+				self.delivery_trip.process_route(optimize=False)
+		return str(context.exception)
+
+	def test_route_transport_error_hides_the_google_maps_key(self):
+		from unittest.mock import patch
+
+		import googlemaps
+
+		error = googlemaps.exceptions.TransportError(Exception("/directions/json?key=AIzaTestRouteKey"))
+		with patch("frappe.log_error") as log_error:
+			self.assertNotIn("AIzaTestRouteKey", self.get_route_error(error))
+		log_error.assert_called_once()
+
+	def test_route_api_error_shows_the_google_maps_status(self):
+		import googlemaps
+
+		error = googlemaps.exceptions.ApiError("NOT_FOUND", "Address not found")
+		self.assertEqual(self.get_route_error(error), "NOT_FOUND (Address not found)")
+
+	def test_dispatch_mail_renders_the_html_template(self):
+		from unittest.mock import patch
+
+		if not frappe.db.exists("Email Template", "_Test Dispatch HTML"):
+			frappe.get_doc(
+				{
+					"doctype": "Email Template",
+					"name": "_Test Dispatch HTML",
+					"subject": "Trip {{ parent }}",
+					"use_html": 1,
+					"response_html": "<p>Stop for {{ customer }}</p>",
+				}
+			).insert()
+		frappe.db.set_single_value("Delivery Settings", "dispatch_template", "_Test Dispatch HTML")
+		self.delivery_trip.submit()
+
+		with patch("frappe.sendmail") as sendmail:
+			notify_customers(self.delivery_trip.name)
+
+		self.assertEqual(sendmail.call_args.kwargs["subject"], f"Trip {self.delivery_trip.name}")
+		self.assertIn("Stop for _Test Customer", sendmail.call_args.kwargs["message"])
+
+	def test_dispatch_mail_only_for_submitted_trips_and_own_contacts(self):
+		self.assertRaises(frappe.ValidationError, notify_customers, self.delivery_trip.name)
+
+		other_contact = frappe.get_doc(
+			{
+				"doctype": "Contact",
+				"first_name": "_Test Other Customer Contact",
+				"email_ids": [{"email_id": "other-customer-contact@example.com", "is_primary": 1}],
+				"links": [{"link_doctype": "Customer", "link_name": "_Test Customer 1"}],
+			}
+		).insert()
+		self.delivery_trip.delivery_stops[0].contact = other_contact.name
+		self.assertRaises(frappe.ValidationError, self.delivery_trip.save)
 
 
 def create_address(driver):
@@ -129,6 +444,7 @@ def create_driver():
 			{
 				"doctype": "Driver",
 				"full_name": "Newton Scmander",
+				"status": "Active",
 				"cell_number": "98343424242",
 				"license_number": "B809",
 			}

@@ -8,6 +8,7 @@ import frappe
 from frappe import _
 from frappe.model.meta import get_field_precision
 from frappe.utils import cint, flt, formatdate, get_link_to_form, getdate, now
+from frappe.utils.caching import request_cache
 
 import erpnext
 from erpnext.accounts.doctype.accounting_dimension.accounting_dimension import (
@@ -16,6 +17,7 @@ from erpnext.accounts.doctype.accounting_dimension.accounting_dimension import (
 )
 from erpnext.accounts.doctype.accounting_dimension_filter.accounting_dimension_filter import (
 	get_dimension_filter_map,
+	get_dimension_label,
 )
 from erpnext.accounts.doctype.accounting_period.accounting_period import ClosedAccountingPeriod
 from erpnext.accounts.doctype.budget.budget import validate_expense_against_budget
@@ -219,16 +221,47 @@ def distribute_gl_based_on_cost_center_allocation(gl_map, precision=None, from_r
 			new_gl_map.append(d)
 			continue
 
-		for sub_cost_center, percentage in cost_center_allocation:
-			gle = copy.deepcopy(d)
-			gle.cost_center = sub_cost_center
-			for field in ("debit", "credit", "debit_in_account_currency", "credit_in_account_currency"):
-				gle[field] = flt(flt(d.get(field)) * percentage / 100, precision)
-			new_gl_map.append(gle)
+		new_gl_map.extend(split_gl_entry_by_cost_center_allocation(d, cost_center_allocation, precision))
 
 	return new_gl_map
 
 
+def get_transaction_currency_precision(entry, default_precision):
+	if not entry.get("transaction_currency"):
+		return default_precision
+	return get_field_precision(
+		frappe.get_meta("GL Entry").get_field("debit_in_transaction_currency"),
+		currency=entry.transaction_currency,
+	)
+
+
+def split_gl_entry_by_cost_center_allocation(gl_entry, cost_center_allocation, precision):
+	transaction_precision = get_transaction_currency_precision(gl_entry, precision)
+	field_precisions = {
+		"debit": precision,
+		"credit": precision,
+		"debit_in_account_currency": precision,
+		"credit_in_account_currency": precision,
+		"debit_in_transaction_currency": transaction_precision,
+		"credit_in_transaction_currency": transaction_precision,
+	}
+	split_entries = []
+	cumulative_percentage = 0
+	allocated = dict.fromkeys(field_precisions, 0)
+	for sub_cost_center, percentage in cost_center_allocation:
+		cumulative_percentage += percentage
+		entry = copy.deepcopy(gl_entry)
+		entry.cost_center = sub_cost_center
+		for field, field_precision in field_precisions.items():
+			allocated_till_now = flt(flt(gl_entry.get(field)) * cumulative_percentage / 100, field_precision)
+			entry[field] = flt(allocated_till_now - allocated[field], field_precision)
+			allocated[field] = allocated_till_now
+		split_entries.append(entry)
+
+	return split_entries
+
+
+@request_cache
 def get_cost_center_allocation_data(company, posting_date, cost_center):
 	cost_center_allocation = frappe.db.get_value(
 		"Cost Center Allocation",
@@ -238,8 +271,8 @@ def get_cost_center_allocation_data(company, posting_date, cost_center):
 			"valid_from": ("<=", posting_date),
 			"main_cost_center": cost_center,
 		},
-		pluck="name",
-		order_by="valid_from desc",
+		pluck=True,
+		order_by="valid_from desc, creation desc",
 	)
 
 	if not cost_center_allocation:
@@ -249,6 +282,7 @@ def get_cost_center_allocation_data(company, posting_date, cost_center):
 		"Cost Center Allocation Percentage",
 		{"parent": cost_center_allocation},
 		["cost_center", "percentage"],
+		order_by="idx",
 		as_list=True,
 	)
 
@@ -406,11 +440,12 @@ def save_entries(gl_map, adv_adj, update_outstanding, from_repost=False):
 		make_entry(entry, adv_adj, update_outstanding, from_repost)
 
 
-def make_entry(args, adv_adj, update_outstanding, from_repost=False):
+def make_entry(args, adv_adj, update_outstanding, from_repost=False, *, from_reversal=False):
 	gle = frappe.new_doc("GL Entry")
 	gle.update(args)
 	gle.flags.ignore_permissions = 1
 	gle.flags.from_repost = from_repost
+	gle.flags.from_reversal = from_reversal
 	gle.flags.adv_adj = adv_adj
 	gle.flags.update_outstanding = update_outstanding or "Yes"
 	gle.flags.notify_update = False
@@ -487,20 +522,23 @@ def process_debit_credit_difference(gl_map):
 def get_debit_credit_difference(gl_map, precision):
 	debit_credit_diff = 0.0
 	trx_cur_debit_credit_diff = 0
+	transaction_precision = 0
 
 	for entry in gl_map:
 		entry.debit = flt(entry.debit, precision)
 		entry.credit = flt(entry.credit, precision)
 		debit_credit_diff += entry.debit - entry.credit
 
-		entry.debit_in_transaction_currency = flt(entry.debit_in_transaction_currency, precision)
-		entry.credit_in_transaction_currency = flt(entry.credit_in_transaction_currency, precision)
+		entry_precision = get_transaction_currency_precision(entry, precision)
+		transaction_precision = max(transaction_precision, entry_precision)
+		entry.debit_in_transaction_currency = flt(entry.debit_in_transaction_currency, entry_precision)
+		entry.credit_in_transaction_currency = flt(entry.credit_in_transaction_currency, entry_precision)
 		trx_cur_debit_credit_diff += (
 			entry.debit_in_transaction_currency - entry.credit_in_transaction_currency
 		)
 
 	debit_credit_diff = flt(debit_credit_diff, precision)
-	trx_cur_debit_credit_diff = flt(trx_cur_debit_credit_diff, precision)
+	trx_cur_debit_credit_diff = flt(trx_cur_debit_credit_diff, transaction_precision)
 
 	return debit_credit_diff, trx_cur_debit_credit_diff
 
@@ -557,7 +595,12 @@ def make_round_off_gle(gl_map, debit_credit_diff, trx_cur_debit_credit_diff, pre
 					debit_credit_diff -= flt(d.debit) - flt(d.credit)
 				else:
 					debit_credit_diff += flt(d.credit)
+				trx_cur_debit_credit_diff -= flt(d.debit_in_transaction_currency) - flt(
+					d.credit_in_transaction_currency
+				)
 				round_off_account_exists = True
+
+		debit_credit_diff = flt(debit_credit_diff, precision)
 
 		if round_off_account_exists and abs(debit_credit_diff) < (1.0 / (10**precision)):
 			gl_map.remove(round_off_gle)
@@ -689,18 +732,27 @@ def make_reverse_gl_entries(
 		).run(as_dict=1)
 
 	if gl_entries:
+		if immutable_ledger_enabled:
+			# reversals are booked on the day of cancellation
+			posting_date = posting_date or getdate()
+
 		create_payment_ledger_entry(
 			gl_entries,
 			cancel=1,
 			adv_adj=adv_adj,
 			update_outstanding=update_outstanding,
 			partial_cancel=partial_cancel,
+			posting_date=posting_date,
 		)
 		validate_accounting_period(gl_entries)
-		check_freezing_date(gl_entries[0]["posting_date"], adv_adj)
 
 		is_opening = any(d.get("is_opening") == "Yes" for d in gl_entries)
-		validate_against_pcv(is_opening, gl_entries[0]["posting_date"], gl_entries[0]["company"])
+
+		validation_date = posting_date or gl_entries[0]["posting_date"]
+
+		check_freezing_date(validation_date, adv_adj)
+		validate_against_pcv(is_opening, validation_date, gl_entries[0]["company"])
+
 		if partial_cancel:
 			# Partial cancel is only used by `Advance` in separate account feature.
 			# Only cancel GL entries for unlinked reference using `voucher_detail_no`
@@ -765,12 +817,12 @@ def make_reverse_gl_entries(
 
 			if immutable_ledger_enabled:
 				new_gle["is_cancelled"] = 0
-				new_gle["posting_date"] = frappe.form_dict.get("posting_date") or getdate()
-			elif posting_date:
+
+			if posting_date:
 				new_gle["posting_date"] = posting_date
 
-			if new_gle["debit"] or new_gle["credit"]:
-				make_entry(new_gle, adv_adj, "Yes")
+			if any([debit, credit, debit_in_account_currency, credit_in_account_currency]):
+				make_entry(new_gle, adv_adj, "Yes", from_reversal=True)
 
 
 def check_freezing_date(posting_date, adv_adj=False):
@@ -797,12 +849,23 @@ def check_freezing_date(posting_date, adv_adj=False):
 				)
 
 
-def validate_against_pcv(is_opening, posting_date, company):
-	if is_opening and frappe.db.exists("Period Closing Voucher", {"docstatus": 1, "company": company}):
+def validate_opening_entry_against_pcv(company):
+	if frappe.db.exists("Period Closing Voucher", {"docstatus": 1, "company": company}):
 		frappe.throw(
-			_("Opening Entry can not be created after Period Closing Voucher is created."),
+			_(
+				"A Period Closing Voucher is already submitted and an Opening Entry can no longer be created. {0} to learn more."
+			).format(
+				'<a href="https://docs.frappe.io/erpnext/period-closing-voucher#14-pcv-and-opening-entries" target="_blank" rel="noopener">'
+				+ _("Read the docs")
+				+ "</a>"
+			),
 			title=_("Invalid Opening Entry"),
 		)
+
+
+def validate_against_pcv(is_opening, posting_date, company):
+	if is_opening:
+		validate_opening_entry_against_pcv(company)
 
 	# Local import so you don't have to touch file-level imports
 	from frappe.query_builder.functions import Max
@@ -835,15 +898,17 @@ def set_as_cancel(voucher_type, voucher_no):
 
 
 def validate_allowed_dimensions(gl_entry, dimension_filter_map):
+	meta = frappe.get_meta("GL Entry")
 	for key, value in dimension_filter_map.items():
 		dimension = key[0]
 		account = key[1]
 
 		if gl_entry.account == account:
+			dimension_label = get_dimension_label(meta, dimension)
 			if value["is_mandatory"] and not gl_entry.get(dimension):
 				frappe.throw(
 					_("{0} is mandatory for account {1}").format(
-						frappe.bold(frappe.unscrub(dimension)), frappe.bold(gl_entry.account)
+						frappe.bold(dimension_label), frappe.bold(gl_entry.account)
 					),
 					MandatoryAccountDimensionError,
 				)
@@ -853,7 +918,7 @@ def validate_allowed_dimensions(gl_entry, dimension_filter_map):
 					frappe.throw(
 						_("Invalid value {0} for {1} against account {2}").format(
 							frappe.bold(gl_entry.get(dimension)),
-							frappe.bold(frappe.unscrub(dimension)),
+							frappe.bold(dimension_label),
 							frappe.bold(gl_entry.account),
 						),
 						InvalidAccountDimensionError,
@@ -863,7 +928,7 @@ def validate_allowed_dimensions(gl_entry, dimension_filter_map):
 					frappe.throw(
 						_("Invalid value {0} for {1} against account {2}").format(
 							frappe.bold(gl_entry.get(dimension)),
-							frappe.bold(frappe.unscrub(dimension)),
+							frappe.bold(dimension_label),
 							frappe.bold(gl_entry.account),
 						),
 						InvalidAccountDimensionError,

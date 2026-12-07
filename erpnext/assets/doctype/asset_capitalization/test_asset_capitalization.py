@@ -4,20 +4,30 @@
 import unittest
 
 import frappe
-from frappe.utils import cint, flt, getdate, now_datetime
+from frappe.utils import cint, flt, now_datetime
 
 from erpnext.assets.doctype.asset.depreciation import post_depreciation_entries
 from erpnext.assets.doctype.asset.test_asset import (
 	create_asset,
 	create_asset_data,
+	create_fixed_asset_item,
 	set_depreciation_settings_in_company,
 )
 from erpnext.assets.doctype.asset_depreciation_schedule.asset_depreciation_schedule import (
 	get_asset_depr_schedule_doc,
 )
 from erpnext.stock.doctype.item.test_item import create_item
+from erpnext.stock.doctype.purchase_receipt.test_purchase_receipt import make_purchase_receipt
 from erpnext.stock.doctype.serial_and_batch_bundle.test_serial_and_batch_bundle import (
 	make_serial_batch_bundle,
+)
+from erpnext.stock.doctype.stock_entry.stock_entry_utils import make_stock_entry
+from erpnext.tests.permission_test_utils import (
+	as_user,
+	assert_refused_for_names,
+	assert_refused_without,
+	make_company_fenced_user,
+	make_fenced_user,
 )
 
 
@@ -339,6 +349,259 @@ class TestAssetCapitalization(unittest.TestCase):
 		asset_capitalization.cancel()
 		self.assertFalse(get_actual_gle_dict(asset_capitalization.name))
 		self.assertFalse(get_actual_sle_dict(asset_capitalization.name))
+
+	def test_grouped_stock_item_rows_split_fifo_rate(self):
+		from erpnext.stock.doctype.warehouse.test_warehouse import create_warehouse
+
+		company = "_Test Company"
+		warehouse = create_warehouse("_Test Warehouse for Grouped FIFO Rows", company=company)
+		item = create_item(
+			"_Test Grouped FIFO Rows Item", is_stock_item=1, is_fixed_asset=0, is_purchase_item=1
+		)
+		target_item = create_fixed_asset_item("_Test Grouped FIFO Rows Target Item")
+
+		make_purchase_receipt(item_code=item.item_code, qty=1, rate=100, company=company, warehouse=warehouse)
+		make_purchase_receipt(item_code=item.item_code, qty=1, rate=200, company=company, warehouse=warehouse)
+
+		asset_capitalization = frappe.new_doc("Asset Capitalization")
+		asset_capitalization.company = company
+		asset_capitalization.target_item_code = target_item.name
+		asset_capitalization.append(
+			"stock_items", {"item_code": item.item_code, "warehouse": warehouse, "stock_qty": 1}
+		)
+		asset_capitalization.append(
+			"stock_items", {"item_code": item.item_code, "warehouse": warehouse, "stock_qty": 1}
+		)
+		asset_capitalization.insert()
+
+		rates = [d.valuation_rate for d in asset_capitalization.stock_items]
+		self.assertEqual(rates, [100, 200])
+
+	def test_consumed_asset_value_for_manual_depreciation_method(self):
+		from erpnext.assets.doctype.asset.depreciation import get_value_after_depreciation_on_disposal_date
+
+		asset_values = {}
+		for method in ("Straight Line", "Manual"):
+			asset = create_depreciation_asset(
+				asset_name=f"Capitalization {method} Asset",
+				asset_value=100000,
+				expected_value_after_useful_life=10000,
+				depreciation_method=method,
+				submit=1,
+			)
+			asset_values[method] = get_value_after_depreciation_on_disposal_date(asset.name, "2021-06-30")
+
+		# value on the disposal date, not the value at the end of useful life
+		self.assertNotEqual(asset_values["Manual"], 10000)
+		self.assertEqual(asset_values["Manual"], asset_values["Straight Line"])
+
+	def test_consumed_asset_value_for_manual_depreciation_schedule_with_custom_amounts(self):
+		from erpnext.assets.doctype.asset.depreciation import get_value_after_depreciation_on_disposal_date
+
+		asset = create_depreciation_asset(
+			asset_name="Capitalization Custom Manual Asset",
+			asset_value=100000,
+			expected_value_after_useful_life=10000,
+			depreciation_method="Manual",
+		)
+		asset.insert()
+
+		asset_depr_schedule_doc = get_asset_depr_schedule_doc(asset.name, "Draft")
+		for schedule, depreciation_amount in zip(
+			asset_depr_schedule_doc.depreciation_schedule, [50000, 30000, 10000], strict=True
+		):
+			schedule.depreciation_amount = depreciation_amount
+		asset_depr_schedule_doc.save()
+
+		asset = frappe.get_doc("Asset", asset.name)
+		asset.submit()
+
+		self.assertEqual(get_value_after_depreciation_on_disposal_date(asset.name, "2020-06-30"), 75136.61)
+		self.assertEqual(get_value_after_depreciation_on_disposal_date(asset.name, "2021-06-30"), 35123.29)
+
+		asset_depr_schedule_doc = get_asset_depr_schedule_doc(asset.name, "Active")
+		self.assertEqual(
+			[d.depreciation_amount for d in asset_depr_schedule_doc.depreciation_schedule],
+			[50000, 30000, 10000],
+		)
+
+	def test_consumed_asset_value_for_existing_asset_with_fiscal_year_schedule(self):
+		from erpnext.assets.doctype.asset.depreciation import get_value_after_depreciation_on_disposal_date
+
+		# 5 opening depreciations up to 31-03-2025, schedule runs to 31st March (not the purchase anniversary)
+		asset = create_asset(
+			asset_name="Capitalization Existing Asset",
+			calculate_depreciation=1,
+			purchase_date="2020-12-23",
+			available_for_use_date="2020-12-23",
+			gross_purchase_amount=23895945,
+			purchase_amount=23895945,
+			opening_accumulated_depreciation=14496517,
+			opening_number_of_booked_depreciations=5,
+			total_number_of_depreciations=10,
+			expected_value_after_useful_life=1098496.59,
+			depreciation_start_date="2026-03-31",
+			depreciation_method="Manual",
+			submit=1,
+		)
+
+		# depreciation from 01-04-2025 to 21-03-2026: 2279744.841 * 355 / 365 = 2217286.08
+		self.assertEqual(get_value_after_depreciation_on_disposal_date(asset.name, "2026-03-21"), 7182141.92)
+
+		self.assertEqual(get_value_after_depreciation_on_disposal_date(asset.name, "2025-03-31"), 9399428)
+
+	def test_items_tagged_to_wip_composite_asset(self):
+		from erpnext.assets.doctype.asset_capitalization.asset_capitalization import (
+			get_items_tagged_to_wip_composite_asset,
+		)
+
+		target_asset = create_asset(is_composite_asset=1, warehouse="Stores - _TC")
+		pr = make_purchase_receipt(do_not_save=1)
+		pr.items[0].wip_composite_asset = target_asset.name
+		pr.insert()
+		pr.submit()
+
+		def build_kwargs(name):
+			return {"params": {"target_asset": name}}
+
+		roles = ["Manufacturing Manager", "Stock User"]
+		with as_user(
+			make_company_fenced_user("capitalization-other-company@example.com", roles, "_Test Company 1")
+		):
+			assert_refused_for_names(
+				self, get_items_tagged_to_wip_composite_asset, build_kwargs, [target_asset.name]
+			)
+
+		with as_user(make_fenced_user("capitalization-quality_manager@example.com", ["Quality Manager"])):
+			assert_refused_without(
+				self, [pr.name], get_items_tagged_to_wip_composite_asset, **build_kwargs(target_asset.name)
+			)
+
+		with as_user(make_fenced_user("capitalization-manufacturing_manager@example.com", roles)):
+			stock_items, _asset_items = get_items_tagged_to_wip_composite_asset(
+				**build_kwargs(target_asset.name)
+			)
+		self.assertEqual(stock_items[0].purchase_receipt, pr.name)
+
+	def test_rebuilding_gl_entries_does_not_dispose_the_consumed_asset_again(self):
+		consumed_asset = create_depreciation_asset(submit=1, total_number_of_depreciations=10)
+		target_asset = create_asset(is_composite_asset=1, warehouse="Stores - _TC")
+		asset_capitalization = create_asset_capitalization(
+			capitalization_method="Choose a WIP composite asset",
+			target_asset=target_asset.name,
+			consumed_asset=consumed_asset.name,
+			submit=1,
+		)
+
+		schedule_count = frappe.db.count("Asset Depreciation Schedule", {"asset": consumed_asset.name})
+		value_after_depreciation = consumed_asset.db_get("value_after_depreciation")
+		gl_before = get_actual_gle_dict(asset_capitalization.name)
+
+		# a repost of the voucher rebuilds its GL entries
+		rebuilt_gl = {}
+		for gle in asset_capitalization.get_gl_entries():
+			rebuilt_gl[gle.account] = rebuilt_gl.get(gle.account, 0) + gle.debit - gle.credit
+
+		self.assertEqual(rebuilt_gl, gl_before)
+		self.assertEqual(
+			frappe.db.count("Asset Depreciation Schedule", {"asset": consumed_asset.name}), schedule_count
+		)
+		self.assertEqual(consumed_asset.db_get("value_after_depreciation"), value_after_depreciation)
+
+	def test_capitalization_and_submitted_target_asset_are_cancelled_together(self):
+		for cancel_target_first in (False, True):
+			with self.subTest(cancel_target_first=cancel_target_first):
+				consumed_asset = create_asset(submit=1, warehouse="Stores - _TC")
+				target_asset = create_asset(is_composite_asset=1, warehouse="Stores - _TC")
+				asset_capitalization = create_asset_capitalization(
+					capitalization_method="Choose a WIP composite asset",
+					target_asset=target_asset.name,
+					consumed_asset=consumed_asset.name,
+					submit=1,
+				)
+				target_asset.reload()
+				target_asset.submit()
+
+				if cancel_target_first:
+					target_asset.cancel()
+				else:
+					asset_capitalization.cancel()
+
+				self.assertEqual(asset_capitalization.db_get("docstatus"), 2)
+				self.assertEqual(target_asset.db_get("docstatus"), 2)
+				self.assertNotEqual(consumed_asset.db_get("status"), "Capitalized")
+
+	def test_consumed_asset_cannot_be_added_twice(self):
+		consumed_asset = create_asset(submit=1, warehouse="Stores - _TC")
+		target_asset = create_asset(is_composite_asset=1, warehouse="Stores - _TC")
+		asset_capitalization = create_asset_capitalization(
+			capitalization_method="Choose a WIP composite asset",
+			target_asset=target_asset.name,
+			consumed_asset=consumed_asset.name,
+		)
+		asset_capitalization.append("asset_items", {"asset": consumed_asset.name})
+
+		self.assertRaises(frappe.ValidationError, asset_capitalization.save)
+
+	def test_capitalization_before_the_last_booked_depreciation_is_refused(self):
+		consumed_asset = create_depreciation_asset(submit=1)
+		target_asset = create_asset(is_composite_asset=1, warehouse="Stores - _TC")
+
+		self.assertRaises(
+			frappe.ValidationError,
+			create_asset_capitalization,
+			capitalization_method="Choose a WIP composite asset",
+			target_asset=target_asset.name,
+			consumed_asset=consumed_asset.name,
+			posting_date="2020-06-30",
+		)
+
+	def test_capitalization_roles_consume_stock_and_depreciating_assets(self):
+		make_stock_entry(
+			item_code="Capitalization Source Stock Item",
+			target="_Test Warehouse - _TC",
+			qty=3,
+			basic_rate=1000,
+		)
+		capitalizations = {}
+		for role in ("Manufacturing Manager", "Quality Manager", "Accounts User"):
+			with self.subTest(role=role):
+				consumed_asset = create_depreciation_asset(submit=1, total_number_of_depreciations=10)
+				target_asset = create_asset(is_composite_asset=1, warehouse="Stores - _TC")
+				user = make_fenced_user(f"capitalization-{frappe.scrub(role)}@example.com", [role])
+				with as_user(user):
+					asset_capitalization = create_asset_capitalization(
+						capitalization_method="Choose a WIP composite asset",
+						target_asset=target_asset.name,
+						consumed_asset=consumed_asset.name,
+						stock_rate=1000,
+					)
+					asset_capitalization.submit()
+
+				self.assertTrue(asset_capitalization.stock_items[0].valuation_rate)
+				self.assertEqual(consumed_asset.db_get("status"), "Capitalized")
+				capitalizations[role] = (user, asset_capitalization)
+
+		user, asset_capitalization = capitalizations["Manufacturing Manager"]
+		with as_user(user):
+			asset_capitalization.cancel()
+		consumed_asset = asset_capitalization.asset_items[0].asset
+		self.assertNotEqual(frappe.db.get_value("Asset", consumed_asset, "status"), "Capitalized")
+
+	def test_stock_lookups_still_need_stock_ledger_access(self):
+		from erpnext.assets.doctype.asset_capitalization.asset_capitalization import (
+			get_consumed_stock_item_details,
+			get_warehouse_details,
+		)
+
+		args = {
+			"item_code": "Capitalization Source Stock Item",
+			"warehouse": "_Test Warehouse - _TC",
+			"company": "_Test Company",
+		}
+		with as_user(make_fenced_user("capitalization-sales-user@example.com", ["Sales User"])):
+			self.assertRaises(frappe.PermissionError, get_consumed_stock_item_details, args)
+			self.assertRaises(frappe.PermissionError, get_warehouse_details, args)
 
 
 def create_asset_capitalization_data():

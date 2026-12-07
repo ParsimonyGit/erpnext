@@ -8,6 +8,7 @@ from frappe import _
 from frappe.utils import cint, flt, get_time, now_datetime
 
 from erpnext.controllers.status_updater import StatusUpdater
+from erpnext.setup.doctype.uom.uom import validate_uoms_are_enabled
 
 
 class UOMMustBeIntegerError(frappe.ValidationError):
@@ -40,6 +41,9 @@ class TransactionBase(StatusUpdater):
 
 	def validate_uom_is_integer(self, uom_field, qty_fields, child_dt=None):
 		validate_uom_is_integer(self, uom_field, qty_fields, child_dt)
+
+	def validate_item_stock_uom_is_integer(self, item_field, qty_fields, child_dt, row_filter=None):
+		validate_item_stock_uom_is_integer(self, item_field, qty_fields, child_dt, row_filter)
 
 	def copy_terms_and_conditions_attachments(self):
 		if (
@@ -98,11 +102,12 @@ class TransactionBase(StatusUpdater):
 			is_child = val.get("is_child_table")
 			ref_doc = {}
 			item_ref_dn = []
+			child_rows = []
 			for d in self.get_all_children(self.doctype + " Item"):
 				ref_dn = d.get(val["ref_dn_field"])
 				if ref_dn:
 					if is_child:
-						self.compare_values({key: [ref_dn]}, val["compare_fields"], d)
+						child_rows.append((ref_dn, d))
 						if ref_dn not in item_ref_dn:
 							item_ref_dn.append(ref_dn)
 						elif not val.get("allow_duplicate_prev_row_id"):
@@ -111,6 +116,12 @@ class TransactionBase(StatusUpdater):
 						ref_doc.setdefault(key, [])
 						if ref_dn not in ref_doc[key]:
 							ref_doc[key].append(ref_dn)
+			if child_rows:
+				prev_doc_detail_map = self.get_prev_doc_reference_details(
+					item_ref_dn, key, val["compare_fields"]
+				)
+				for ref_dn, d in child_rows:
+					self.compare_prev_doc_values(prev_doc_detail_map, key, ref_dn, val["compare_fields"], d)
 			if ref_doc:
 				self.compare_values(ref_doc, val["compare_fields"])
 
@@ -118,13 +129,20 @@ class TransactionBase(StatusUpdater):
 		for reference_doctype, ref_dn_list in ref_doc.items():
 			prev_doc_detail_map = self.get_prev_doc_reference_details(ref_dn_list, reference_doctype, fields)
 			for reference_name in ref_dn_list:
-				prevdoc_values = prev_doc_detail_map.get(reference_name)
-				if not prevdoc_values:
-					frappe.throw(_("Invalid reference {0} {1}").format(reference_doctype, reference_name))
+				self.compare_prev_doc_values(
+					prev_doc_detail_map, reference_doctype, reference_name, fields, doc
+				)
 
-				for field, condition in fields:
-					if prevdoc_values[field] not in [None, ""] and field not in self.exclude_fields:
-						self.validate_value(field, condition, prevdoc_values[field], doc)
+	def compare_prev_doc_values(
+		self, prev_doc_detail_map, reference_doctype, reference_name, fields, doc=None
+	):
+		prevdoc_values = prev_doc_detail_map.get(reference_name)
+		if not prevdoc_values:
+			frappe.throw(_("Invalid reference {0} {1}").format(reference_doctype, reference_name))
+
+		for field, condition in fields:
+			if prevdoc_values[field] not in [None, ""] and field not in self.exclude_fields:
+				self.validate_value(field, condition, prevdoc_values[field], doc)
 
 	def get_prev_doc_reference_details(self, reference_names, reference_doctype, fields):
 		prev_doc_detail_map = {}
@@ -140,46 +158,65 @@ class TransactionBase(StatusUpdater):
 		return prev_doc_detail_map
 
 	def validate_rate_with_reference_doc(self, ref_details):
-		if self.get("is_internal_supplier"):
+		# a Quotation's rate binds the Sales Order even for an internal transfer
+		if self.doctype != "Sales Order" and self.is_internal_transfer():
 			return
 
 		buying_doctypes = ["Purchase Order", "Purchase Invoice", "Purchase Receipt"]
 
 		if self.doctype in buying_doctypes:
 			action, role_allowed_to_override = frappe.get_cached_value(
-				"Buying Settings", "None", ["maintain_same_rate_action", "role_to_override_stop_action"]
+				"Buying Settings",
+				"Buying Settings",
+				["maintain_same_rate_action", "role_to_override_stop_action"],
 			)
 		else:
 			action, role_allowed_to_override = frappe.get_cached_value(
-				"Selling Settings", "None", ["maintain_same_rate_action", "role_to_override_stop_action"]
+				"Selling Settings",
+				"Selling Settings",
+				["maintain_same_rate_action", "role_to_override_stop_action"],
 			)
 
 		stop_actions = []
 		for ref_dt, ref_dn_field, ref_link_field in ref_details:
 			reference_names = [d.get(ref_link_field) for d in self.get("items") if d.get(ref_link_field)]
-			reference_details = self.get_reference_details(reference_names, ref_dt + " Item")
+			reference_rows = self.get_reference_rows(reference_names, ref_dt + " Item")
 			for d in self.get("items"):
 				if d.get(ref_link_field):
-					ref_rate = reference_details.get(d.get(ref_link_field))
+					ref_row = reference_rows.get(d.get(ref_link_field))
 
-					if abs(flt(d.rate - ref_rate, d.precision("rate"))) >= 0.01:
+					if abs(flt(d.rate - ref_row.rate, d.precision("rate"))) >= 0.01:
 						if action == "Stop":
 							if role_allowed_to_override not in frappe.get_roles():
 								stop_actions.append(
-									_("Row #{0}: Rate must be same as {1}: {2} ({3} / {4})").format(
-										d.idx, ref_dt, d.get(ref_dn_field), d.rate, ref_rate
-									)
+									self.get_rate_mismatch_message(d, ref_dt, d.get(ref_dn_field), ref_row)
 								)
 						else:
 							frappe.msgprint(
-								_("Row #{0}: Rate must be same as {1}: {2} ({3} / {4})").format(
-									d.idx, ref_dt, d.get(ref_dn_field), d.rate, ref_rate
-								),
+								self.get_rate_mismatch_message(d, ref_dt, d.get(ref_dn_field), ref_row),
 								title=_("Warning"),
 								indicator="orange",
 							)
 		if stop_actions:
 			frappe.throw(stop_actions, as_list=True)
+
+	def get_rate_mismatch_message(self, row, ref_dt, ref_dn, ref_row):
+		from erpnext.stock.get_item_details import has_source_doc_permission
+
+		# the rate comes from ref_row, so check the document that holds it
+		if has_source_doc_permission(ref_dt, ref_row.parent, frappe.session.user):
+			return _("Row #{0}: Rate must be same as {1}: {2} ({3} / {4})").format(
+				row.idx, ref_dt, ref_dn, row.rate, ref_row.rate
+			)
+		return _("Row #{0}: Rate must be same as {1}: {2}").format(row.idx, ref_dt, ref_dn)
+
+	def get_reference_rows(self, reference_names, reference_doctype):
+		rows = frappe.get_all(
+			reference_doctype,
+			filters={"name": ("in", reference_names)},
+			fields=["name", "rate", "parent"],
+		)
+		return {row.name: row for row in rows}
 
 	def get_reference_details(self, reference_names, reference_doctype):
 		return frappe._dict(
@@ -314,17 +351,23 @@ def delete_events(ref_type, ref_name):
 		frappe.delete_doc("Event", events, for_reload=True)
 
 
-def validate_uom_is_integer(doc, uom_field, qty_fields, child_dt=None):
-	if isinstance(qty_fields, str):
-		qty_fields = [qty_fields]
-
-	distinct_uoms = tuple(set(uom for uom in (d.get(uom_field) for d in doc.get_all_children()) if uom))
-	integer_uoms = set(
+def get_whole_number_uoms(uoms):
+	distinct_uoms = tuple(set(uom for uom in uoms if uom))
+	return set(
 		d[0]
 		for d in frappe.db.get_values(
 			"UOM", (("name", "in", distinct_uoms), ("must_be_whole_number", "=", 1)), cache=True
 		)
 	)
+
+
+def validate_uom_is_integer(doc, uom_field, qty_fields, child_dt=None):
+	if isinstance(qty_fields, str):
+		qty_fields = [qty_fields]
+
+	uoms = {d.get(uom_field) for d in doc.get_all_children()}
+	validate_uoms_are_enabled(uoms)
+	integer_uoms = get_whole_number_uoms(uoms)
 
 	if not integer_uoms:
 		return
@@ -332,18 +375,50 @@ def validate_uom_is_integer(doc, uom_field, qty_fields, child_dt=None):
 	for d in doc.get_all_children(parenttype=child_dt):
 		if d.get(uom_field) in integer_uoms:
 			for f in qty_fields:
-				qty = d.get(f)
-				if qty:
-					precision = d.precision(f)
-					if abs(cint(qty) - flt(qty, precision)) > 0.0000001:
-						frappe.throw(
-							_(
-								"Row {1}: Quantity ({0}) cannot be a fraction. To allow this, disable '{2}' in UOM {3}."
-							).format(
-								flt(qty, precision),
-								d.idx,
-								frappe.bold(_("Must be Whole Number")),
-								frappe.bold(d.get(uom_field)),
-							),
-							UOMMustBeIntegerError,
-						)
+				validate_qty_is_integer(d.get(f), d.get(uom_field), d.precision(f), d.idx)
+
+
+def validate_item_stock_uom_is_integer(doc, item_field, qty_fields, child_dt, row_filter=None):
+	if isinstance(qty_fields, str):
+		qty_fields = [qty_fields]
+
+	rows = doc.get_all_children(parenttype=child_dt)
+	if row_filter:
+		rows = [d for d in rows if row_filter(d)]
+
+	item_codes = {d.get(item_field) for d in rows if d.get(item_field)}
+	if not item_codes:
+		return
+
+	item_stock_uoms = dict(
+		frappe.get_all(
+			"Item", filters={"name": ["in", item_codes]}, fields=["name", "stock_uom"], as_list=True
+		)
+	)
+	validate_uoms_are_enabled(item_stock_uoms.values())
+	integer_uoms = get_whole_number_uoms(item_stock_uoms.values())
+
+	for d in rows:
+		if stock_uom := item_stock_uoms.get(d.get(item_field)):
+			if stock_uom in integer_uoms:
+				for f in qty_fields:
+					validate_qty_is_integer(d.get(f), stock_uom, d.precision(f), d.idx)
+
+
+def validate_qty_is_integer(qty, uom, precision, row_idx):
+	if not qty:
+		return
+
+	qty = flt(qty, precision)
+	if qty != cint(qty):
+		frappe.throw(
+			_(
+				"Row {1}: Quantity ({0}) cannot be a fraction. To allow this, disable '{2}' in UOM {3}."
+			).format(
+				qty,
+				row_idx,
+				frappe.bold(_("Must be Whole Number")),
+				frappe.bold(uom),
+			),
+			UOMMustBeIntegerError,
+		)

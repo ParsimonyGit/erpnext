@@ -31,6 +31,7 @@ class OpeningInvoiceCreationTool(Document):
 		create_missing_party: DF.Check
 		invoice_type: DF.Literal["Sales", "Purchase"]
 		invoices: DF.Table[OpeningInvoiceCreationToolItem]
+		project: DF.Link | None
 	# end: auto-generated types
 
 	def onload(self):
@@ -73,14 +74,17 @@ class OpeningInvoiceCreationTool(Document):
 			"count(name) as total_invoices",
 			"sum(outstanding_amount) as outstanding_amount",
 		]
-		companies = frappe.get_all("Company", fields=["name as company", "default_currency as currency"])
+		companies = frappe.get_list("Company", fields=["name as company", "default_currency as currency"])
 		if not companies:
 			return None, None
 
 		company_wise_currency = {row.company: row.currency for row in companies}
 		for doctype in ["Sales Invoice", "Purchase Invoice"]:
 			invoices = frappe.get_all(
-				doctype, filters=dict(is_opening="Yes", docstatus=1), fields=fields, group_by="company"
+				doctype,
+				filters=dict(is_opening="Yes", docstatus=1, company=("in", list(company_wise_currency))),
+				fields=fields,
+				group_by="company",
 			)
 			prepare_invoice_summary(doctype, invoices)
 
@@ -120,6 +124,17 @@ class OpeningInvoiceCreationTool(Document):
 		for d in ("Party", "Outstanding Amount", "Temporary Opening Account"):
 			if not row.get(scrub(d)):
 				frappe.throw(mandatory_error_msg.format(row.idx, d, self.invoice_type))
+
+		self.validate_temporary_opening_account(row)
+
+	def validate_temporary_opening_account(self, row):
+		account_type = frappe.get_cached_value("Account", row.temporary_opening_account, "account_type")
+		if account_type != "Temporary":
+			frappe.throw(
+				_("Row #{0}: {1} account is not of type {2}").format(
+					row.idx, row.temporary_opening_account, "Temporary"
+				)
+			)
 
 	def get_invoices(self):
 		invoices = []
@@ -190,6 +205,7 @@ class OpeningInvoiceCreationTool(Document):
 					"description": row.item_name or "Opening Invoice Item",
 					income_expense_account_field: row.temporary_opening_account,
 					"cost_center": cost_center,
+					"project": row.get("project") or self.get("project"),
 				}
 			)
 
@@ -224,7 +240,7 @@ class OpeningInvoiceCreationTool(Document):
 
 		return invoice
 
-	@frappe.whitelist()
+	@frappe.whitelist(methods=["POST"])
 	def make_invoices(self):
 		self.validate_company()
 		invoices = self.get_invoices()
@@ -239,6 +255,7 @@ class OpeningInvoiceCreationTool(Document):
 			job_id = f"opening_invoice::{self.name}"
 
 			if not is_job_enqueued(job_id):
+				# nosemgrep: frappe-semgrep-rules.rules.frappe-enqueue-without-after-commit -- user action, invoices are passed to the job
 				enqueue(
 					start_import,
 					queue="default",
@@ -253,22 +270,35 @@ class OpeningInvoiceCreationTool(Document):
 def start_import(invoices):
 	errors = 0
 	names = []
+	total = len(invoices)
 	for idx, d in enumerate(invoices):
+		# Scope each invoice to a savepoint so a failure only undoes that invoice.
+		# A plain rollback() would discard the whole transaction — including invoices
+		# imported earlier in this batch and the error logs of earlier failures (the
+		# latter only survive on mariadb because the Error Log table is MyISAM; on
+		# postgres they would be lost). Rolling back to a savepoint keeps both.
+		savepoint = f"opening_invoice_{frappe.generate_hash(length=8)}"
+		frappe.db.savepoint(savepoint)
+		is_last = idx == total - 1
 		try:
 			invoice_number = None
 			if d.invoice_number:
 				invoice_number = d.invoice_number
-			publish(idx, len(invoices), d.doctype)
 			doc = frappe.get_doc(d)
 			doc.flags.ignore_mandatory = True
+			# the outstanding amount is entered inclusive of tax, so taxes must not
+			# be added on top of it
+			doc.flags.dont_auto_add_taxes = True
 			doc.insert(set_name=invoice_number)
 			doc.submit()
 			frappe.db.commit()
 			names.append(doc.name)
+			publish(idx, total, d.doctype, errors=errors if is_last else None)
 		except Exception:
 			errors += 1
 			frappe.db.rollback()
 			doc.log_error("Opening invoice creation failed")
+			publish(idx, total, d.doctype, errors=errors if is_last else None)
 	if errors:
 		frappe.msgprint(
 			_("You had {} errors while creating opening invoices. Check {} for more details").format(
@@ -280,7 +310,7 @@ def start_import(invoices):
 	return names
 
 
-def publish(index, total, doctype):
+def publish(index, total, doctype, errors=None):
 	frappe.publish_realtime(
 		"opening_invoice_creation_progress",
 		dict(
@@ -288,6 +318,7 @@ def publish(index, total, doctype):
 			message=_("Creating {} out of {} {}").format(index + 1, total, doctype),
 			count=index + 1,
 			total=total,
+			errors=errors,
 		),
 		user=frappe.session.user,
 	)
@@ -298,6 +329,7 @@ def get_temporary_opening_account(company=None):
 	if not company:
 		return
 
+	frappe.has_permission("Company", "read", company, throw=True)
 	accounts = frappe.get_all("Account", filters={"company": company, "account_type": "Temporary"})
 	if not accounts:
 		frappe.throw(_("Please add a Temporary Opening account in Chart of Accounts"))

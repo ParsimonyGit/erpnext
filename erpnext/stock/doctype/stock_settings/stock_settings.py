@@ -13,6 +13,12 @@ from frappe.utils.html_utils import clean_html
 
 from erpnext.stock.utils import check_pending_reposting
 
+BOOT_FIELDS = (
+	"disable_serial_no_and_batch_selector",
+	"sample_retention_warehouse",
+	"pick_serial_and_batch_based_on",
+)
+
 
 class StockSettings(Document):
 	# begin: auto-generated types
@@ -77,11 +83,11 @@ class StockSettings(Document):
 			"stock_uom",
 			"allow_negative_stock",
 			"default_warehouse",
-			"set_qty_in_transactions_based_on_serial_no_input",
 			"use_serial_batch_fields",
 			"set_serial_and_batch_bundle_naming_based_on_naming_series",
 		]:
-			frappe.db.set_default(key, self.get(key, ""))
+			value = self.get(key)
+			frappe.db.set_default(key, "" if value is None else value)
 
 		from erpnext.utilities.naming import set_by_naming_series
 
@@ -93,10 +99,14 @@ class StockSettings(Document):
 			make_mandatory=0,
 		)
 
-		# show/hide barcode field
-		for name in ["barcode", "barcodes", "scan_barcode"]:
+		for doctype, fieldname in get_transaction_barcode_fields():
 			frappe.make_property_setter(
-				{"fieldname": name, "property": "hidden", "value": 0 if self.show_barcode_field else 1},
+				{
+					"doctype": doctype,
+					"fieldname": fieldname,
+					"property": "hidden",
+					"value": 0 if self.show_barcode_field else 1,
+				},
 				validate_fields_for_doctype=False,
 			)
 
@@ -109,6 +119,16 @@ class StockSettings(Document):
 		self.change_precision_for_for_sales()
 		self.change_precision_for_purchase()
 		self.validate_do_not_use_batchwise_valuation()
+
+	def on_update(self):
+		self.clear_boot_cache()
+
+	def clear_boot_cache(self):
+		"""Boot sends `BOOT_FIELDS` in sysdefaults."""
+		if any(self.has_value_changed(field) for field in BOOT_FIELDS):
+			frappe.cache.delete_key("bootinfo")
+			# Requests before commit can cache the old boot again.
+			frappe.db.after_commit.add(lambda: frappe.cache.delete_key("bootinfo"))
 
 	def validate_do_not_use_batchwise_valuation(self):
 		doc_before_save = self.get_doc_before_save()
@@ -148,7 +168,7 @@ class StockSettings(Document):
 			# which does not have it's own valuation method
 			sle = frappe.db.sql(
 				"""select name from `tabStock Ledger Entry` sle
-				where exists(select name from tabItem
+				where sle.is_cancelled=0 and exists(select name from tabItem
 					where name=sle.item_code and (valuation_method is null or valuation_method='')) limit 1
 			"""
 			)
@@ -267,13 +287,6 @@ class StockSettings(Document):
 	@staticmethod
 	def make_property_setter_for_precision(doctypes):
 		for doctype in doctypes:
-			if property_name := frappe.db.exists(
-				"Property Setter",
-				{"doc_type": doctype, "field_name": "conversion_factor", "property": "precision"},
-			):
-				frappe.db.set_value("Property Setter", property_name, "value", 9)
-				continue
-
 			make_property_setter(
 				doctype,
 				"conversion_factor",
@@ -294,9 +307,19 @@ def clean_all_descriptions():
 
 @frappe.whitelist()
 def get_enable_stock_uom_editing():
-	return frappe.get_cached_value(
+	return frappe.get_single_value(
 		"Stock Settings",
-		None,
 		["allow_to_edit_stock_uom_qty_for_sales", "allow_to_edit_stock_uom_qty_for_purchase"],
 		as_dict=1,
 	)
+
+
+def get_transaction_barcode_fields():
+	fields = []
+	for doctype in frappe.get_all("DocField", filters={"fieldname": "scan_barcode"}, pluck="parent"):
+		fields.append((doctype, "scan_barcode"))
+		for table_field in frappe.get_meta(doctype).get_table_fields():
+			if frappe.get_meta(table_field.options).has_field("barcode"):
+				fields.append((table_field.options, "barcode"))
+
+	return fields

@@ -122,6 +122,29 @@ class POSClosingEntry(StatusUpdater):
 			{"data": self, "currency": currency},
 		)
 
+	def before_submit(self):
+		self.validate_session_invoices_are_included()
+
+	def validate_session_invoices_are_included(self):
+		included_invoices = {d.pos_invoice for d in self.pos_transactions}
+		session_invoices = get_session_invoices(
+			self.period_start_date, frappe.utils.now_datetime(), self.pos_profile, self.user
+		)
+		missing_invoices = [d.name for d in session_invoices if d.name not in included_invoices]
+		if not missing_invoices:
+			return
+
+		invoice_list = ", ".join(frappe.bold(name) for name in missing_invoices[:10])
+		if len(missing_invoices) > 10:
+			invoice_list += " " + _("and {0} more").format(len(missing_invoices) - 10)
+
+		frappe.throw(
+			_(
+				"Invoices {0} of this POS session are not in this POS Closing Entry. Create the POS Closing Entry again to include them."
+			).format(invoice_list),
+			title=_("Missing Invoices"),
+		)
+
 	def on_submit(self):
 		consolidate_pos_invoices(closing_entry=self)
 		frappe.publish_realtime(
@@ -133,9 +156,19 @@ class POSClosingEntry(StatusUpdater):
 	def on_cancel(self):
 		unconsolidate_pos_invoices(closing_entry=self)
 
-	@frappe.whitelist()
+	@frappe.whitelist(methods=["POST"])
 	def retry(self):
-		consolidate_pos_invoices(closing_entry=self)
+		self.load_from_db()
+		if self.docstatus == 0 or self.status != "Failed":
+			frappe.throw(_("Only a POS Closing Entry with status Failed can be retried"))
+
+		if self.docstatus == 2:
+			self.check_permission("cancel")
+			unconsolidate_pos_invoices(closing_entry=self)
+		else:
+			self.check_permission("submit")
+			self.validate_session_invoices_are_included()
+			consolidate_pos_invoices(closing_entry=self)
 
 	def update_opening_entry(self, for_cancel=False):
 		opening_entry = frappe.get_doc("POS Opening Entry", self.pos_opening_entry)
@@ -147,12 +180,30 @@ class POSClosingEntry(StatusUpdater):
 @frappe.whitelist()
 @frappe.validate_and_sanitize_search_inputs
 def get_cashiers(doctype, txt, searchfield, start, page_len, filters):
+	pos_profile = filters.get("parent")
+	if not pos_profile or not frappe.db.exists("POS Profile", pos_profile):
+		return []
+
+	ptype = "select" if frappe.only_has_select_perm("POS Profile") else "read"
+	frappe.has_permission("POS Profile", ptype, doc=pos_profile, throw=True)
+
 	cashiers_list = frappe.get_all("POS Profile User", filters=filters, fields=["user"], as_list=1)
 	return [c for c in cashiers_list]
 
 
 @frappe.whitelist()
 def get_pos_invoices(start, end, pos_profile, user):
+	frappe.has_permission("POS Profile", doc=pos_profile, throw=True)
+	frappe.has_permission("POS Invoice", throw=True)
+
+	# need to get taxes and payments so can't avoid get_doc
+	return [
+		frappe.get_doc("POS Invoice", d.name).as_dict()
+		for d in get_session_invoices(start, end, pos_profile, user)
+	]
+
+
+def get_session_invoices(start, end, pos_profile, user):
 	data = frappe.db.sql(
 		"""
 	select
@@ -168,11 +219,7 @@ def get_pos_invoices(start, end, pos_profile, user):
 		as_dict=1,
 	)
 
-	data = list(filter(lambda d: get_datetime(start) <= get_datetime(d.timestamp) <= get_datetime(end), data))
-	# need to get taxes and payments so can't avoid get_doc
-	data = [frappe.get_doc("POS Invoice", d.name).as_dict() for d in data]
-
-	return data
+	return list(filter(lambda d: get_datetime(start) <= get_datetime(d.timestamp) <= get_datetime(end), data))
 
 
 def make_closing_entry_from_opening(opening_entry):
@@ -232,17 +279,21 @@ def make_closing_entry_from_opening(opening_entry):
 					frappe._dict({"account_head": t.account_head, "rate": t.rate, "amount": t.tax_amount})
 				)
 
+		change_payment_row = get_change_payment_row(d.payments, d.account_for_change_amount)
 		for p in d.payments:
+			amount = flt(p.amount)
+			if p is change_payment_row:
+				amount -= flt(d.change_amount)
 			existing_pay = [pay for pay in payments if pay.mode_of_payment == p.mode_of_payment]
 			if existing_pay:
-				existing_pay[0].expected_amount += flt(p.amount)
+				existing_pay[0].expected_amount += amount
 			else:
 				payments.append(
 					frappe._dict(
 						{
 							"mode_of_payment": p.mode_of_payment,
 							"opening_amount": 0,
-							"expected_amount": p.amount,
+							"expected_amount": amount,
 						}
 					)
 				)
@@ -252,3 +303,13 @@ def make_closing_entry_from_opening(opening_entry):
 	closing_entry.set("taxes", taxes)
 
 	return closing_entry
+
+
+def get_change_payment_row(rows, change_account):
+	"""Choose the payment row that supplied change for this invoice."""
+	change_account_rows = [row for row in rows if row.account == change_account]
+	return (
+		next((row for row in change_account_rows if row.type == "Cash"), None)
+		or next(iter(change_account_rows), None)
+		or next((row for row in rows if row.type == "Cash"), None)
+	)

@@ -4,12 +4,14 @@ from urllib.parse import urlsplit
 import frappe
 import requests
 from frappe import _
+from frappe.core.doctype.file.utils import get_safe_file_name
 from frappe.utils import escape_html
 from frappe.utils.file_manager import save_file
 from lxml import etree
 
 GENERICODE_FETCH_TIMEOUT = 15
 LOCAL_FILE_PREFIXES = ("/files/", "/private/files/")
+DEFAULT_FILE_NAME = "genericode.xml"
 
 
 class RemoteGenericodeUrlNotAllowedError(Exception):
@@ -20,8 +22,11 @@ class CodeListSelectionMismatchError(Exception):
 	pass
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def import_genericode():
+	# check before save(), which only runs after the XML is fetched and parsed; denies exactly who save() would, sooner
+	frappe.has_permission("Code List", "create", throw=True)
+
 	try:
 		content, file_name = get_uploaded_genericode_file()
 
@@ -52,7 +57,7 @@ def import_genericode_from_url(
 ):
 	"""Import a Code List from a trusted backend URL."""
 	content = fetch_genericode_from_url(url)
-	file_name = urlsplit(url).path.rsplit("/", 1)[-1] or "genericode.xml"
+	file_name = urlsplit(url).path.rsplit("/", 1)[-1] or DEFAULT_FILE_NAME
 
 	return import_genericode_content(
 		doctype=doctype,
@@ -131,7 +136,7 @@ def import_genericode_content(
 	code_list.save()
 
 	file_doc = save_file(
-		fname=file_name,
+		fname=get_safe_file_name(file_name or "").lstrip(".") or DEFAULT_FILE_NAME,
 		content=content,
 		dt=doctype,
 		dn=code_list.name,
@@ -161,7 +166,7 @@ def parse_genericode_content(content: bytes):
 	return etree.fromstring(content, parser=parser)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def process_genericode_import(
 	code_list_name: str,
 	file_name: str,
@@ -171,6 +176,11 @@ def process_genericode_import(
 	filters: str | None = None,
 ):
 	from erpnext.edi.doctype.common_code.common_code import import_genericode
+
+	# Same reasoning as above: common_code.save() enforces this per document, but only after the
+	# file has been read and its XML parsed and queried.
+	frappe.has_permission("Common Code", "create", throw=True)
+	frappe.has_permission("Code List", doc=code_list_name, throw=True)
 
 	column_map = {"code": code_column, "title": title_column, "description": description_column}
 

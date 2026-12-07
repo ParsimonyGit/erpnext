@@ -23,10 +23,11 @@ from erpnext.stock.doctype.item.item import (
 	get_item_attribute,
 	get_timeline_data,
 	get_uom_conv_factor,
+	set_item_default,
 	validate_is_stock_item,
 )
 from erpnext.stock.doctype.stock_entry.stock_entry_utils import make_stock_entry
-from erpnext.stock.get_item_details import get_item_details
+from erpnext.stock.get_item_details import get_item_details, get_item_tax_template
 
 test_ignore = ["BOM"]
 test_dependencies = ["Warehouse", "Item Group", "Item Tax Template", "Brand", "Item Attribute"]
@@ -74,10 +75,49 @@ def make_item(item_code=None, properties=None, uoms=None, barcode=None):
 	return item
 
 
+def make_uom_conversion_factor(from_uom, to_uom, value, category="Mass", legacy=False):
+	for uom in (from_uom, to_uom):
+		if not frappe.db.exists("UOM", uom):
+			frappe.get_doc(doctype="UOM", uom_name=uom, category=category).insert()
+
+	if legacy:
+		return frappe.get_doc(
+			doctype="UOM Conversion Factor",
+			category=category,
+			from_uom=from_uom,
+			to_uom=to_uom,
+			value=value,
+		).db_insert()
+
+	# only one conversion may exist between two UOMs, and an earlier test of the class may have made it
+	conversion = frappe.qb.DocType("UOM Conversion Factor")
+	existing = (
+		frappe.qb.from_(conversion)
+		.select(conversion.name)
+		.where(conversion.category == category)
+		.where(
+			((conversion.from_uom == from_uom) & (conversion.to_uom == to_uom))
+			| ((conversion.from_uom == to_uom) & (conversion.to_uom == from_uom))
+		)
+		.limit(1)
+		.run(pluck=True)
+	)
+	doc = (
+		frappe.get_doc("UOM Conversion Factor", existing[0])
+		if existing
+		else frappe.new_doc("UOM Conversion Factor")
+	)
+	doc.update({"category": category, "from_uom": from_uom, "to_uom": to_uom, "value": value})
+	return doc.save()
+
+
 class TestItem(FrappeTestCase):
 	def setUp(self):
 		super().setUp()
 		frappe.flags.attribute_values = None
+
+	def tearDown(self):
+		frappe.db.rollback()
 
 	def get_item(self, idx):
 		item_code = test_records[idx].get("item_code")
@@ -150,6 +190,7 @@ class TestItem(FrappeTestCase):
 				"conversion_factor": 1,
 				"price_list_uom_dependant": 1,
 				"ignore_pricing_rule": 1,
+				"qty": 1,
 			}
 		)
 
@@ -240,10 +281,10 @@ class TestItem(FrappeTestCase):
 					"tax_category": data["tax_category"],
 					"company": "_Test Company",
 					"price_list": "_Test Price List",
-					"currency": "_Test Currency",
+					"currency": "INR",
 					"doctype": "Sales Order",
 					"conversion_rate": 1,
-					"price_list_currency": "_Test Currency",
+					"price_list_currency": "INR",
 					"plc_conversion_rate": 1,
 					"order_type": "Sales",
 					"customer": "_Test Customer",
@@ -257,6 +298,24 @@ class TestItem(FrappeTestCase):
 			self.assertEqual(
 				json.loads(details.item_tax_rate), expected_item_tax_map[details.item_tax_template]
 			)
+
+	def test_item_follows_item_group_tax_changes(self):
+		item_group = frappe.get_doc(
+			{
+				"doctype": "Item Group",
+				"item_group_name": f"_Test Tax Group {frappe.generate_hash(length=6)}",
+				"parent_item_group": "All Item Groups",
+				"taxes": [{"item_tax_template": "_Test Account Excise Duty @ 10 - _TC"}],
+			}
+		).insert()
+		item = make_item(properties={"item_group": item_group.name})
+		self.assertFalse(item.taxes)
+
+		item_group.taxes[0].item_tax_template = "_Test Account Excise Duty @ 12 - _TC"
+		item_group.save()
+
+		ctx = frappe._dict(item_code=item.name, tax_category="", company="_Test Company")
+		self.assertEqual(get_item_tax_template(ctx), "_Test Account Excise Duty @ 12 - _TC")
 
 	def test_item_defaults(self):
 		frappe.delete_doc_if_exists("Item", "Test Item With Defaults", force=1)
@@ -288,10 +347,10 @@ class TestItem(FrappeTestCase):
 				"item_code": "Test Item With Defaults",
 				"company": "_Test Company",
 				"price_list": "_Test Price List",
-				"currency": "_Test Currency",
+				"currency": "INR",
 				"doctype": "Sales Invoice",
 				"conversion_rate": 1,
-				"price_list_currency": "_Test Currency",
+				"price_list_currency": "INR",
 				"plc_conversion_rate": 1,
 				"customer": "_Test Customer",
 			}
@@ -311,16 +370,28 @@ class TestItem(FrappeTestCase):
 				"item_code": "Test Item With Defaults",
 				"company": "_Test Company",
 				"price_list": "_Test Price List",
-				"currency": "_Test Currency",
+				"currency": "INR",
 				"doctype": "Purchase Invoice",
 				"conversion_rate": 1,
-				"price_list_currency": "_Test Currency",
+				"price_list_currency": "INR",
 				"plc_conversion_rate": 1,
 				"supplier": "_Test Supplier",
 			}
 		)
 		for key, value in purchase_item_check.items():
 			self.assertEqual(value, purchase_item_details.get(key))
+
+	def test_set_item_default_refreshes_cached_item(self):
+		item = make_item(
+			properties={
+				"item_defaults": [{"company": "_Test Company", "default_warehouse": "_Test Warehouse - _TC"}]
+			}
+		)
+
+		set_item_default(item.name, "_Test Company", "income_account", "_Test Account Sales - _TC")
+
+		cached_item = frappe.get_cached_doc("Item", item.name)
+		self.assertEqual(cached_item.item_defaults[0].income_account, "_Test Account Sales - _TC")
 
 	def test_item_default_validations(self):
 		with self.assertRaises(frappe.ValidationError) as ve:
@@ -359,6 +430,222 @@ class TestItem(FrappeTestCase):
 
 		self.assertRaises(InvalidItemAttributeValueError, attribute.save)
 		frappe.db.rollback()
+
+	def test_disabled_attribute_blocks_only_attribute_changes(self):
+		frappe.delete_doc_if_exists("Item", "_Test Disabled Attribute Template-L", force=1)
+		frappe.delete_doc_if_exists("Item", "_Test Disabled Attribute Template", force=1)
+		frappe.delete_doc_if_exists("Item Attribute", "_Test Disabled Size", force=1)
+
+		attribute = frappe.get_doc(
+			{
+				"doctype": "Item Attribute",
+				"attribute_name": "_Test Disabled Size",
+				"item_attribute_values": [
+					{"attribute_value": "Large", "abbr": "L"},
+					{"attribute_value": "Small", "abbr": "S"},
+				],
+			}
+		).insert()
+
+		template = make_item(
+			"_Test Disabled Attribute Template",
+			{
+				"has_variants": 1,
+				"variant_based_on": "Item Attribute",
+				"attributes": [{"attribute": attribute.name}],
+			},
+		)
+
+		variant = create_variant(template.name, {attribute.name: "Large"})
+		variant.save()
+
+		attribute.disabled = 1
+		attribute.save()
+
+		variant.reload()
+		variant.description = "Edited after the attribute was disabled"
+		variant.save()
+
+		variant.reload()
+		variant.attributes[0].attribute_value = "Small"
+		self.assertRaises(frappe.ValidationError, variant.save)
+
+	def test_rename_attribute_value_updates_variants(self):
+		frappe.delete_doc_if_exists("Item", "_Test Variant Item-L", force=1)
+
+		variant = create_variant("_Test Variant Item", {"Test Size": "Large"})
+		variant.save()
+
+		attribute = frappe.get_doc("Item Attribute", "Test Size")
+		for row in attribute.item_attribute_values:
+			if row.attribute_value == "Large":
+				row.attribute_value = "Larger"
+				break
+
+		def restore_test_size_large():
+			doc = frappe.get_doc("Item Attribute", "Test Size")
+			for row in doc.item_attribute_values:
+				if row.attribute_value == "Larger":
+					row.attribute_value = "Large"
+					break
+			frappe.flags.attribute_values = None
+			doc.save()
+
+		self.addCleanup(restore_test_size_large)
+
+		frappe.flags.attribute_values = None
+		attribute.save()
+
+		self.assertEqual(
+			frappe.db.get_value(
+				"Item Variant Attribute",
+				{"parent": variant.name, "attribute": "Test Size"},
+				"attribute_value",
+			),
+			"Larger",
+		)
+
+	def test_swapped_attribute_value_renames_update_variants(self):
+		frappe.delete_doc_if_exists("Item", "_Test Variant Item-L", force=1)
+		frappe.delete_doc_if_exists("Item", "_Test Variant Item-S", force=1)
+
+		large_variant = create_variant("_Test Variant Item", {"Test Size": "Large"})
+		large_variant.save()
+
+		small_variant = create_variant("_Test Variant Item", {"Test Size": "Small"})
+		small_variant.save()
+
+		attribute = frappe.get_doc("Item Attribute", "Test Size")
+		original_values = {row.name: row.attribute_value for row in attribute.item_attribute_values}
+
+		def restore_test_size_values():
+			doc = frappe.get_doc("Item Attribute", "Test Size")
+			for row in doc.item_attribute_values:
+				row.attribute_value = original_values[row.name]
+			frappe.flags.attribute_values = None
+			doc.save()
+
+		self.addCleanup(restore_test_size_values)
+
+		for row in attribute.item_attribute_values:
+			if row.attribute_value == "Large":
+				row.attribute_value = "Small"
+			elif row.attribute_value == "Small":
+				row.attribute_value = "Large"
+
+		frappe.flags.attribute_values = None
+		attribute.save()
+
+		self.assertEqual(
+			frappe.db.get_value(
+				"Item Variant Attribute",
+				{"parent": large_variant.name, "attribute": "Test Size"},
+				"attribute_value",
+			),
+			"Small",
+		)
+		self.assertEqual(
+			frappe.db.get_value(
+				"Item Variant Attribute",
+				{"parent": small_variant.name, "attribute": "Test Size"},
+				"attribute_value",
+			),
+			"Large",
+		)
+
+	def test_rename_attribute_abbr_updates_variant_item_code(self):
+		frappe.delete_doc_if_exists("Item", "_Test Variant Item-L", force=1)
+		frappe.delete_doc_if_exists("Item", "_Test Variant Item-LRG", force=1)
+
+		variant = create_variant("_Test Variant Item", {"Test Size": "Large"})
+		variant.save()
+
+		attribute = frappe.get_doc("Item Attribute", "Test Size")
+		for row in attribute.item_attribute_values:
+			if row.attribute_value == "Large":
+				row.abbr = "LRG"
+				break
+
+		def restore_test_size_abbr():
+			doc = frappe.get_doc("Item Attribute", "Test Size")
+			for row in doc.item_attribute_values:
+				if row.attribute_value == "Large":
+					row.abbr = "L"
+					break
+			frappe.flags.attribute_values = None
+			doc.save()
+
+		self.addCleanup(restore_test_size_abbr)
+		self.addCleanup(lambda: frappe.delete_doc_if_exists("Item", "_Test Variant Item-LRG", force=1))
+
+		frappe.flags.attribute_values = None
+		attribute.save()
+
+		self.assertFalse(frappe.db.exists("Item", "_Test Variant Item-L"))
+		self.assertTrue(frappe.db.exists("Item", "_Test Variant Item-LRG"))
+		self.assertEqual(
+			frappe.db.get_value("Item", "_Test Variant Item-LRG", "item_name"),
+			"_Test Variant Item-LRG",
+		)
+
+	def test_rename_attribute_abbr_updates_variant_item_name_from_template_name(self):
+		# item_name can be derived from the template's item_name, which may differ from its
+		# item_code (e.g. a friendly display name vs. a SKU-style code). The variant's item_name
+		# must follow the abbreviation rename the same way item_code does.
+		frappe.delete_doc_if_exists("Item", "_Test Variant Item Diff-L", force=1)
+		frappe.delete_doc_if_exists("Item", "_Test Variant Item Diff-LRG", force=1)
+		frappe.delete_doc_if_exists("Item", "_Test Variant Item Diff", force=1)
+
+		template = frappe.get_doc("Item", "_Test Variant Item").as_dict()
+		template = frappe.get_doc(
+			{
+				"doctype": "Item",
+				"item_code": "_Test Variant Item Diff",
+				"item_name": "Test Variant Friendly Name",
+				"item_group": template.item_group,
+				"stock_uom": template.stock_uom,
+				"has_variants": 1,
+				"attributes": [{"attribute": "Test Size"}],
+			}
+		)
+		template.insert()
+		self.addCleanup(lambda: frappe.delete_doc_if_exists("Item", "_Test Variant Item Diff", force=1))
+
+		variant = create_variant("_Test Variant Item Diff", {"Test Size": "Large"})
+		variant.save()
+		self.assertEqual(variant.item_code, "_Test Variant Item Diff-L")
+		self.assertEqual(variant.item_name, "Test Variant Friendly Name-L")
+
+		# even a manually customized item_name (unrelated to the auto-generated pattern) must be
+		# rebuilt on abbreviation rename, since item_code and item_name are meant to stay in lockstep.
+		frappe.db.set_value("Item", variant.name, "item_name", "Custom Friendly Large Shirt Name")
+
+		attribute = frappe.get_doc("Item Attribute", "Test Size")
+		for row in attribute.item_attribute_values:
+			if row.attribute_value == "Large":
+				row.abbr = "LRG"
+				break
+
+		def restore_test_size_abbr():
+			doc = frappe.get_doc("Item Attribute", "Test Size")
+			for row in doc.item_attribute_values:
+				if row.attribute_value == "Large":
+					row.abbr = "L"
+					break
+			frappe.flags.attribute_values = None
+			doc.save()
+
+		self.addCleanup(restore_test_size_abbr)
+		self.addCleanup(lambda: frappe.delete_doc_if_exists("Item", "_Test Variant Item Diff-LRG", force=1))
+
+		frappe.flags.attribute_values = None
+		attribute.save()
+
+		self.assertFalse(frappe.db.exists("Item", "_Test Variant Item Diff-L"))
+		self.assertEqual(
+			frappe.db.get_value("Item", "_Test Variant Item Diff-LRG", "item_name"),
+			"Test Variant Friendly Name-LRG",
+		)
 
 	def test_make_item_variant(self):
 		frappe.delete_doc_if_exists("Item", "_Test Variant Item-L", force=1)
@@ -464,6 +751,347 @@ class TestItem(FrappeTestCase):
 		variant.item_name = "_Test Numeric Variant Large 1.5m"
 		variant.save()
 
+	def test_numeric_range_is_read_per_template(self):
+		from erpnext.controllers.item_variant import validate_item_variant_attributes
+
+		template = self.make_numeric_template()
+		validate_item_variant_attributes(create_variant("_Test Variant Item", {"Test Size": "Small"}))
+		frappe.delete_doc_if_exists("Item", f"{template}-L-20", force=1)
+
+		variant = create_variant(template, {"Test Size": "Large", "Test Item Depth": 20})
+		variant.save()
+
+	def test_numeric_attribute_refuses_text(self):
+		template = self.make_numeric_template()
+		variant = create_variant(template, {"Test Size": "Large", "Test Item Depth": "abc"})
+		self.assertRaises(InvalidItemAttributeValueError, variant.save)
+
+		from erpnext.controllers.item_variant import validate_is_incremental
+
+		depth = frappe._dict(from_range=0, to_range=2000, increment=10)
+		validate_is_incremental(depth, "Test Item Depth", "1,000", template)
+
+	def test_manufacturer_variant_is_reused(self):
+		from erpnext.controllers.item_variant import get_variant
+
+		if not frappe.db.exists("Manufacturer", "_Test Variant Manufacturer"):
+			frappe.get_doc({"doctype": "Manufacturer", "short_name": "_Test Variant Manufacturer"}).insert()
+
+		template = make_item(
+			"_Test Manufacturer Template Item", {"has_variants": 1, "variant_based_on": "Manufacturer"}
+		).name
+		variants = [
+			get_variant(
+				template, manufacturer="_Test Variant Manufacturer", manufacturer_part_no="P-100"
+			).name
+			for _call in range(2)
+		]
+
+		self.assertEqual(variants[0], variants[1])
+
+	def test_standard_rate_price_goes_to_a_selling_list(self):
+		item = make_item(
+			properties={
+				"is_stock_item": 1,
+				"standard_rate": 500,
+				"item_defaults": [{"company": "_Test Company", "default_price_list": "Standard Buying"}],
+			}
+		).name
+		self.assertFalse(frappe.db.exists("Item Price", {"item_code": item, "price_list": "Standard Buying"}))
+		self.assertTrue(frappe.db.exists("Item Price", {"item_code": item, "selling": 1}))
+
+		if not frappe.db.exists("Price List", "_Test Second Buying List"):
+			frappe.get_doc(
+				{
+					"doctype": "Price List",
+					"price_list_name": "_Test Second Buying List",
+					"buying": 1,
+					"currency": "INR",
+				}
+			).insert()
+		shared = make_item(
+			properties={
+				"is_stock_item": 0,
+				"standard_rate": 300,
+				"item_defaults": [
+					{
+						"company": "_Test Company",
+						"default_warehouse": "_Test Warehouse - _TC",
+						"default_price_list": "Standard Buying",
+					},
+					{
+						"company": "_Test Company 1",
+						"default_warehouse": "_Test Warehouse 2 - _TC1",
+						"default_price_list": "_Test Second Buying List",
+					},
+				],
+			}
+		).name
+		self.assertEqual(frappe.db.count("Item Price", {"item_code": shared}), 1)
+
+		template = make_item(
+			properties={"has_variants": 1, "standard_rate": 700, "attributes": [{"attribute": "Test Size"}]}
+		)
+		self.assertFalse(frappe.db.exists("Item Price", {"item_code": template.name}))
+
+	@change_settings("Global Defaults", {"default_company": "_Test Company"})
+	@change_settings("Accounts Settings", {"allow_stale": 1})
+	def test_standard_rate_price_uses_the_selling_exchange_rate(self):
+		if not frappe.db.exists("Currency", "TSR"):
+			frappe.get_doc({"doctype": "Currency", "currency_name": "TSR", "enabled": 1}).insert()
+
+		if not frappe.db.exists("Price List", "_Test Selling TSR Standard Rate List"):
+			frappe.get_doc(
+				{
+					"doctype": "Price List",
+					"price_list_name": "_Test Selling TSR Standard Rate List",
+					"selling": 1,
+					"currency": "TSR",
+				}
+			).insert()
+
+		for days, rate, for_buying, for_selling in ((-5, 80, 0, 1), (-1, 90, 1, 0)):
+			frappe.get_doc(
+				{
+					"doctype": "Currency Exchange",
+					"date": add_days(today(), days),
+					"from_currency": "TSR",
+					"to_currency": "INR",
+					"exchange_rate": rate,
+					"for_buying": for_buying,
+					"for_selling": for_selling,
+				}
+			).insert()
+
+		item = make_item(
+			properties={
+				"is_stock_item": 1,
+				"standard_rate": 800,
+				"item_defaults": [
+					{"company": "_Test Company", "default_price_list": "_Test Selling TSR Standard Rate List"}
+				],
+			}
+		).name
+		price = frappe.db.get_value(
+			"Item Price",
+			{"item_code": item, "price_list": "_Test Selling TSR Standard Rate List"},
+			"price_list_rate",
+		)
+		self.assertEqual(price, 10)
+
+	@change_settings("Global Defaults", {"default_company": "Wind Power LLC"})
+	def test_standard_rate_price_uses_the_item_default_company_currency(self):
+		item = make_item(
+			properties={
+				"is_stock_item": 1,
+				"standard_rate": 5000,
+				"item_defaults": [{"company": "_Test Company", "default_price_list": "_Test Price List"}],
+			}
+		).name
+		price = frappe.db.get_value(
+			"Item Price",
+			{"item_code": item, "price_list": "_Test Price List"},
+			["currency", "price_list_rate"],
+			as_dict=True,
+		)
+		self.assertEqual(price, {"currency": "INR", "price_list_rate": 5000})
+
+	@change_settings("Global Defaults", {"default_company": "_Test Company"})
+	@change_settings("Accounts Settings", {"allow_stale": 1})
+	def test_standard_rate_price_in_another_currency_is_rounded(self):
+		from frappe.utils import add_days, today
+
+		if not frappe.db.exists("Currency", "TPR"):
+			frappe.get_doc({"doctype": "Currency", "currency_name": "TPR", "enabled": 1}).insert()
+
+		price_list = frappe.get_doc(
+			{
+				"doctype": "Price List",
+				"price_list_name": "_Test Selling TPR Standard Rate List",
+				"selling": 1,
+				"currency": "TPR",
+			}
+		).insert()
+		frappe.get_doc(
+			{
+				"doctype": "Currency Exchange",
+				"date": add_days(today(), -1),
+				"from_currency": "TPR",
+				"to_currency": "INR",
+				"exchange_rate": 1.1,
+				"for_selling": 1,
+			}
+		).insert()
+
+		item = make_item(
+			properties={
+				"is_stock_item": 1,
+				"standard_rate": 100,
+				"item_defaults": [{"company": "_Test Company", "default_price_list": price_list.name}],
+			}
+		).name
+		price = frappe.db.get_value(
+			"Item Price", {"item_code": item, "price_list": price_list.name}, "price_list_rate"
+		)
+		self.assertEqual(price, 90.91)
+
+	@change_settings("Global Defaults", {"default_company": "_Test Company"})
+	@change_settings("Accounts Settings", {"allow_stale": 1})
+	@change_settings("System Settings", {"currency_precision": "", "use_number_format_from_currency": 1})
+	def test_standard_rate_price_is_rounded_to_its_currency_precision(self):
+		if not frappe.db.exists("Currency", "TPT"):
+			frappe.get_doc(
+				{"doctype": "Currency", "currency_name": "TPT", "enabled": 1, "number_format": "#,###.###"}
+			).insert()
+
+		price_list = frappe.get_doc(
+			{
+				"doctype": "Price List",
+				"price_list_name": "_Test Selling TPT Standard Rate List",
+				"selling": 1,
+				"currency": "TPT",
+			}
+		).insert()
+		frappe.get_doc(
+			{
+				"doctype": "Currency Exchange",
+				"date": add_days(today(), -1),
+				"from_currency": "TPT",
+				"to_currency": "INR",
+				"exchange_rate": 1.1,
+				"for_selling": 1,
+			}
+		).insert()
+
+		item = make_item(
+			properties={
+				"is_stock_item": 1,
+				"standard_rate": 100,
+				"item_defaults": [{"company": "_Test Company", "default_price_list": price_list.name}],
+			}
+		).name
+		price = frappe.db.get_value(
+			"Item Price", {"item_code": item, "price_list": price_list.name}, "price_list_rate"
+		)
+		self.assertEqual(price, 90.909)
+
+	def test_maintain_stock_cannot_be_turned_on_after_an_invoice(self):
+		from erpnext.accounts.doctype.purchase_invoice.test_purchase_invoice import make_purchase_invoice
+
+		item = make_item(properties={"is_stock_item": 0})
+		make_purchase_invoice(item_code=item.name, qty=4, rate=250)
+
+		item.reload()
+		item.is_stock_item = 1
+		self.assertRaises(frappe.ValidationError, item.save)
+
+	def test_stock_uom_cannot_change_while_a_work_order_reserves_it(self):
+		from erpnext.manufacturing.doctype.production_plan.test_production_plan import make_bom
+		from erpnext.manufacturing.doctype.work_order.test_work_order import make_wo_order_test_record
+
+		raw_material = make_item(properties={"is_stock_item": 1, "stock_uom": "Nos"})
+		finished_good = make_item(properties={"is_stock_item": 1}).name
+		bom = make_bom(item=finished_good, raw_materials=[raw_material.name], rm_qty=1)
+		make_wo_order_test_record(
+			production_item=finished_good, bom_no=bom.name, qty=10, source_warehouse="_Test Warehouse - _TC"
+		)
+
+		raw_material.reload()
+		raw_material.stock_uom = "Kg"
+		self.assertRaises(frappe.ValidationError, raw_material.save)
+
+	def test_item_default_accounts_follow_the_company(self):
+		for field, account in (
+			("default_discount_account", "Cost of Goods Sold - _TC1"),
+			("deferred_expense_account", "Cost of Goods Sold - _TC1"),
+		):
+			item = make_item(
+				properties={
+					"is_stock_item": 1,
+					"item_defaults": [
+						{"company": "_Test Company", "default_warehouse": "_Test Warehouse - _TC"}
+					],
+				}
+			)
+			item.item_defaults[0].set(field, account)
+			self.assertRaisesRegex(frappe.ValidationError, "doesn't belong to Company", item.save)
+
+	def test_edited_variant_is_checked_for_duplicates_and_range(self):
+		template = self.make_numeric_template()
+		variants = []
+		for size in ("Small", "Large"):
+			variant = create_variant(template, {"Test Size": size, "Test Item Depth": 20})
+			variant.save()
+			variants.append(variant)
+
+		for attribute, value in (("Test Size", "Small"), ("Test Item Depth", 999)):
+			variant = frappe.get_doc("Item", variants[1].name)
+			next(row for row in variant.attributes if row.attribute == attribute).attribute_value = value
+			self.assertRaises(frappe.ValidationError, variant.save)
+
+	def test_merge_keeps_the_target_bin_reservations(self):
+		from erpnext.manufacturing.doctype.production_plan.test_production_plan import make_bom
+		from erpnext.manufacturing.doctype.work_order.test_work_order import make_wo_order_test_record
+		from erpnext.stock.utils import get_bin
+
+		old_item = make_item(properties={"is_stock_item": 1}).name
+		target_item = make_item(properties={"is_stock_item": 1}).name
+		finished_good = make_item(properties={"is_stock_item": 1}).name
+		make_stock_entry(item_code=old_item, target="_Test Warehouse - _TC", qty=10, basic_rate=100)
+		make_stock_entry(item_code=target_item, target="_Test Warehouse - _TC", qty=5, basic_rate=300)
+		bom = make_bom(item=finished_good, raw_materials=[target_item], rm_qty=1)
+		make_wo_order_test_record(
+			production_item=finished_good, bom_no=bom.name, qty=6, source_warehouse="_Test Warehouse - _TC"
+		)
+
+		frappe.rename_doc("Item", old_item, target_item, merge=True)
+
+		self.assertEqual(get_bin(target_item, "_Test Warehouse - _TC").reserved_qty_for_production, 6)
+
+	def test_merge_keeps_the_source_demand_in_other_warehouses(self):
+		from erpnext.buying.doctype.purchase_order.test_purchase_order import create_purchase_order
+		from erpnext.stock.utils import get_bin
+
+		old_item = make_item(properties={"is_stock_item": 1}).name
+		target_item = make_item(properties={"is_stock_item": 1}).name
+		make_stock_entry(item_code=target_item, target="_Test Warehouse - _TC", qty=5, basic_rate=300)
+		create_purchase_order(item_code=old_item, warehouse="_Test Warehouse 1 - _TC", qty=7)
+
+		frappe.rename_doc("Item", old_item, target_item, merge=True)
+
+		self.assertEqual(get_bin(target_item, "_Test Warehouse 1 - _TC").ordered_qty, 7)
+
+	def make_numeric_template(self):
+		frappe.flags.attribute_values = None
+		if not frappe.db.exists("Item Attribute", "Test Item Depth"):
+			frappe.get_doc(
+				{
+					"doctype": "Item Attribute",
+					"attribute_name": "Test Item Depth",
+					"numeric_values": 1,
+					"from_range": 0,
+					"to_range": 50,
+					"increment": 10,
+				}
+			).insert()
+
+		return make_item(
+			"_Test Depth Template Item",
+			{
+				"has_variants": 1,
+				"attributes": [
+					{"attribute": "Test Size"},
+					{
+						"attribute": "Test Item Depth",
+						"numeric_values": 1,
+						"from_range": 0,
+						"to_range": 50,
+						"increment": 10,
+					},
+				],
+			},
+		).name
+
 	def test_item_merging(self):
 		old = create_item(frappe.generate_hash(length=20)).name
 		new = create_item(frappe.generate_hash(length=20)).name
@@ -501,6 +1129,17 @@ class TestItem(FrappeTestCase):
 
 		self.assertFalse(frappe.db.exists("Item", "Test Item Bundle Item 1"))
 
+	def test_invalid_uom_conversion_factor(self):
+		for conversion_factor in (0, -1):
+			with self.subTest(conversion_factor=conversion_factor), self.assertRaisesRegex(
+				frappe.ValidationError, "Conversion Factor must be greater than zero"
+			):
+				make_item(uoms=[{"uom": "Box", "conversion_factor": conversion_factor}])
+
+	def test_preserve_explicit_uom_conversion_factor(self):
+		item = make_item(properties={"stock_uom": "Gram"}, uoms=[{"uom": "Kg", "conversion_factor": 950}])
+		self.assertEqual(item.uoms[0].conversion_factor, 950)
+
 	def test_uom_conversion_factor(self):
 		if frappe.db.exists("Item", "Test Item UOM"):
 			frappe.delete_doc("Item", "Test Item UOM")
@@ -518,9 +1157,77 @@ class TestItem(FrappeTestCase):
 		self.assertEqual(item_doc.uoms[1].uom, "Kg")
 		self.assertEqual(item_doc.uoms[1].conversion_factor, 1000)
 
+	def test_disabled_uom_cannot_be_used_by_item(self):
+		disabled_uom = frappe.get_doc(
+			{"doctype": "UOM", "uom_name": frappe.generate_hash(length=12), "enabled": 0}
+		).insert()
+
+		self.assertRaises(frappe.ValidationError, make_item, properties={"stock_uom": disabled_uom.name})
+		self.assertRaises(
+			frappe.ValidationError,
+			make_item,
+			uoms=[{"uom": disabled_uom.name, "conversion_factor": 2}],
+		)
+
+	def test_default_uoms_need_conversion_when_uoms_are_restricted(self):
+		with change_settings("Stock Settings", {"allow_uom_with_conversion_rate_defined_in_item": 1}):
+			self.assertRaises(frappe.ValidationError, make_item, properties={"sales_uom": "Box"})
+			self.assertRaises(frappe.ValidationError, make_item, properties={"purchase_uom": "Box"})
+			make_item(
+				properties={"sales_uom": "Box", "purchase_uom": "Box"},
+				uoms=[{"uom": "Box", "conversion_factor": 12}],
+			)
+
+		with change_settings("Stock Settings", {"allow_uom_with_conversion_rate_defined_in_item": 0}):
+			make_item(properties={"sales_uom": "Box", "purchase_uom": "Box"})
+
+	def test_variant_default_uom_can_use_template_conversion(self):
+		template = make_item(
+			properties={"has_variants": 1, "attributes": [{"attribute": "Test Size"}]},
+			uoms=[{"uom": "Box", "conversion_factor": 12}],
+		)
+		variant = create_variant(template.name, {"Test Size": "Small"})
+		variant.uoms = []
+		variant.sales_uom = "Box"
+
+		with change_settings("Stock Settings", {"allow_uom_with_conversion_rate_defined_in_item": 1}):
+			variant.insert()
+
+		self.assertNotIn("Box", [row.uom for row in variant.uoms])
+
 	def test_uom_conv_intermediate(self):
 		factor = get_uom_conv_factor("Pound", "Gram")
 		self.assertAlmostEqual(factor, 453.592, 3)
+
+	def test_uom_conv_intermediate_with_shared_target(self):
+		make_uom_conversion_factor("_Test 3 Kg Bag", "Kg", 3)
+		make_uom_conversion_factor("_Test 25 Kg Bag", "Kg", 25)
+
+		factor = get_uom_conv_factor("_Test 3 Kg Bag", "_Test 25 Kg Bag")
+
+		self.assertEqual(factor, 0.12)
+
+	def test_uom_conv_intermediate_with_shared_target_is_deterministic(self):
+		from_uom = "_Test Duplicate UOM Factor From"
+		to_uom = "_Test Duplicate UOM Factor To"
+		make_uom_conversion_factor(from_uom, "Kg", 3, legacy=True)
+		make_uom_conversion_factor(to_uom, "Kg", 25, legacy=True)
+		make_uom_conversion_factor(from_uom, "Kg", 6, legacy=True)
+		make_uom_conversion_factor(to_uom, "Kg", 20, legacy=True)
+
+		factor = get_uom_conv_factor(from_uom, to_uom)
+
+		self.assertEqual(factor, 0.12)
+
+	def test_uom_conv_intermediate_with_shared_target_ignores_zero_divisor(self):
+		from_uom = "_Test Zero UOM Factor From"
+		to_uom = "_Test Zero UOM Factor To"
+		make_uom_conversion_factor(from_uom, "Kg", 3, legacy=True)
+		make_uom_conversion_factor(to_uom, "Kg", 0, legacy=True)
+
+		factor = get_uom_conv_factor(from_uom, to_uom)
+
+		self.assertIsNone(factor)
 
 	def test_uom_conv_base_case(self):
 		factor = get_uom_conv_factor("m", "m")
@@ -556,6 +1263,63 @@ class TestItem(FrappeTestCase):
 			item_doc.has_variants = 1
 			self.assertRaises(StockExistsForTemplate, item_doc.save)
 
+	def test_invalid_upc_a_barcode_is_refused(self):
+		from erpnext.stock.doctype.item.item import InvalidBarcode
+
+		item = make_item(properties={"is_stock_item": 1})
+		item.append("barcodes", {"barcode": "036000291453", "barcode_type": "UPC-A"})
+		self.assertRaises(InvalidBarcode, item.save)
+
+	def test_reorder_group_change_is_checked(self):
+		from erpnext.stock.doctype.warehouse.test_warehouse import create_warehouse
+
+		other_group = create_warehouse("_Test Reorder Other Group", {"is_group": 1})
+		item = make_item(
+			properties={
+				"is_stock_item": 1,
+				"reorder_levels": [
+					{
+						"warehouse_group": "_Test Warehouse Group - _TC",
+						"warehouse": "_Test Warehouse Group-C1 - _TC",
+						"warehouse_reorder_level": 10,
+						"warehouse_reorder_qty": 5,
+						"material_request_type": "Purchase",
+					}
+				],
+			}
+		)
+
+		item.reorder_levels[0].warehouse_group = other_group
+		self.assertRaises(frappe.ValidationError, item.save)
+
+	def test_item_cannot_be_merged_into_a_template(self):
+		item = make_item(properties={"is_stock_item": 1}).name
+		template = make_item(
+			properties={
+				"is_stock_item": 1,
+				"has_variants": 1,
+				"attributes": [{"attribute": "Test Size"}],
+			}
+		).name
+
+		self.assertRaises(frappe.ValidationError, frappe.rename_doc, "Item", item, template, merge=True)
+
+	def test_item_can_be_merged_into_a_variant(self):
+		template = make_item(
+			properties={
+				"is_stock_item": 1,
+				"has_variants": 1,
+				"attributes": [{"attribute": "Test Size"}],
+			}
+		).name
+		variant = create_variant(template, {"Test Size": "Large"})
+		variant.save()
+		item = make_item(properties={"is_stock_item": 1}).name
+
+		frappe.rename_doc("Item", item, variant.name, merge=True)
+
+		self.assertFalse(frappe.db.exists("Item", item))
+
 	def test_add_item_barcode(self):
 		# Clean up
 		frappe.db.sql("""delete from `tabItem Barcode`""")
@@ -570,7 +1334,7 @@ class TestItem(FrappeTestCase):
 			{
 				"barcode": "ARBITRARY_TEXT",
 			},
-			{"barcode": "72527273070", "barcode_type": "UPC-A"},
+			{"barcode": "036000291452", "barcode_type": "UPC-A"},
 			{"barcode": "123456", "barcode_type": "CODE-39"},
 			{"barcode": "401268452363", "barcode_type": "EAN"},
 			{"barcode": "90311017", "barcode_type": "EAN"},
@@ -683,6 +1447,16 @@ class TestItem(FrappeTestCase):
 		except frappe.ValidationError as e:
 			self.fail(f"UoM change not allowed even though no SLE / BIN with positive qty exists: {e}")
 
+	def test_stock_uom_can_change_after_stock_is_cancelled(self):
+		item = create_item(frappe.generate_hash(length=20))
+		make_stock_entry(item_code=item.name, target="_Test Warehouse - _TC", qty=5, basic_rate=10).cancel()
+
+		item.reload()
+		item.stock_uom = "Gram"
+		item.save()
+
+		self.assertEqual(frappe.db.get_value("Bin", {"item_code": item.name}, "stock_uom"), "Gram")
+
 	def test_erasure_of_old_conversions(self):
 		item = create_item("_item change uom")
 		item.stock_uom = "Gram"
@@ -692,6 +1466,22 @@ class TestItem(FrappeTestCase):
 		item.stock_uom = "Nos"
 		item.save()
 		self.assertEqual(len(item.uoms), 1)
+
+	def test_uom_used_by_item_price_cannot_be_removed(self):
+		item = make_item(uoms=[{"uom": "Box", "conversion_factor": 12}])
+		frappe.get_doc(
+			{
+				"doctype": "Item Price",
+				"item_code": item.name,
+				"price_list": "_Test Price List",
+				"uom": "Box",
+				"price_list_rate": 1200,
+			}
+		).insert()
+
+		item.reload()
+		item.uoms = [row for row in item.uoms if row.uom != "Box"]
+		self.assertRaises(frappe.ValidationError, item.save)
 
 	def test_validate_stock_item(self):
 		self.assertRaises(frappe.ValidationError, validate_is_stock_item, "_Test Non Stock Item")
@@ -776,6 +1566,35 @@ class TestItem(FrappeTestCase):
 		item.description = ""
 		item.save()
 		self.assertEqual(item.description, item.item_name)
+
+	def test_item_dashboard_applies_item_user_permissions(self):
+		from frappe.permissions import add_user_permission
+
+		from erpnext.stock.dashboard.item_dashboard import get_data
+
+		allowed, restricted = (make_item(properties={"is_stock_item": 1}).name for _ in range(2))
+		for item_code in (allowed, restricted):
+			make_stock_entry(item_code=item_code, target="_Test Warehouse - _TC", qty=1, basic_rate=100)
+
+		user = frappe.get_doc("User", "test@example.com")
+		user.add_roles("Stock User")
+		add_user_permission("Item", allowed, user.name)
+
+		with self.set_user(user.name):
+			self.assertTrue(get_data(item_code=allowed))
+			self.assertFalse(get_data(item_code=restricted))
+
+	def test_item_dashboard_group_warehouse_includes_children(self):
+		from erpnext.stock.dashboard.item_dashboard import get_data
+		from erpnext.stock.doctype.warehouse.test_warehouse import create_warehouse
+
+		group = create_warehouse("_Test Dashboard Group", {"is_group": 1})
+		child = create_warehouse("_Test Dashboard Child", {"parent_warehouse": group})
+		item_code = make_item(properties={"is_stock_item": 1}).name
+		make_stock_entry(item_code=item_code, target=child, qty=1, basic_rate=100)
+
+		rows = get_data(item_code=item_code, warehouse=group)
+		self.assertEqual([row.warehouse for row in rows], [child])
 
 	def test_item_type_field_change(self):
 		"""Check if critical fields like `is_stock_item`, `has_batch_no` are not changed if transactions exist."""
@@ -882,6 +1701,160 @@ class TestItem(FrappeTestCase):
 		)
 
 		self.assertRaises(frappe.ValidationError, item_doc.save)
+
+	def test_opening_stock_requires_serial_and_batch_settings(self):
+		setups = (
+			({"has_serial_no": 1}, "Serial Number Series"),
+			({"has_batch_no": 1, "create_new_batch": 0}, "Automatically Create New Batch"),
+		)
+		for properties, message in setups:
+			with self.subTest(properties=properties), self.assertRaisesRegex(frappe.ValidationError, message):
+				make_item(
+					properties={"is_stock_item": 1, "opening_stock": 5, "valuation_rate": 100, **properties}
+				)
+
+	def test_opening_stock_with_serial_series(self):
+		item = make_item(
+			properties={
+				"is_stock_item": 1,
+				"has_serial_no": 1,
+				"serial_no_series": "SN-OPENING-.#####",
+				"opening_stock": 5,
+				"valuation_rate": 100,
+				"item_defaults": [{"company": "_Test Company", "default_warehouse": "_Test Warehouse - _TC"}],
+			}
+		)
+		self.assertEqual(frappe.db.count("Serial No", {"item_code": item.name}), 5)
+		self.assertEqual(
+			frappe.db.get_value(
+				"Bin", {"item_code": item.name, "warehouse": "_Test Warehouse - _TC"}, "actual_qty"
+			),
+			5,
+		)
+
+	def test_opening_stock_for_batch_without_series(self):
+		item = make_item(
+			properties={
+				"is_stock_item": 1,
+				"has_batch_no": 1,
+				"create_new_batch": 1,
+				"opening_stock": 5,
+				"valuation_rate": 100,
+				"item_defaults": [{"company": "_Test Company", "default_warehouse": "_Test Warehouse - _TC"}],
+			}
+		)
+
+		actual_qty = frappe.db.get_value(
+			"Stock Ledger Entry", {"item_code": item.name, "is_cancelled": 0}, "actual_qty"
+		)
+		self.assertEqual(actual_qty, 5)
+
+	def test_cannot_unset_serialized_while_bundle_exists(self):
+		from erpnext.stock.doctype.serial_and_batch_bundle.test_serial_and_batch_bundle import (
+			make_serial_batch_bundle,
+		)
+
+		item = make_item(
+			properties={"has_serial_no": 1, "is_stock_item": 1, "serial_no_series": "TSN-UNSET-.####"}
+		).name
+
+		serial_no = f"{item}-SN-01"
+		frappe.get_doc(
+			{"doctype": "Serial No", "serial_no": serial_no, "item_code": item, "company": "_Test Company"}
+		).insert()
+
+		# A draft (unsubmitted) Serial and Batch Bundle for the item must block the change.
+		bundle = make_serial_batch_bundle(
+			{
+				"item_code": item,
+				"warehouse": "_Test Warehouse - _TC",
+				"company": "_Test Company",
+				"qty": 1,
+				"rate": 100,
+				"voucher_type": "Stock Entry",
+				"serial_nos": [serial_no],
+				"type_of_transaction": "Inward",
+				"do_not_submit": True,
+				"ignore_sabb_validation": True,
+			}
+		)
+
+		doc = frappe.get_doc("Item", item)
+		doc.has_serial_no = 0
+		self.assertRaises(frappe.ValidationError, doc.save)
+
+		# Once the bundle is removed, the item can be made non-serialized.
+		frappe.delete_doc("Serial and Batch Bundle", bundle.name, force=True)
+		doc = frappe.get_doc("Item", item)
+		doc.has_serial_no = 0
+		doc.save()
+		self.assertEqual(frappe.db.get_value("Item", item, "has_serial_no"), 0)
+
+	def test_faulty_serial_and_batch_series_are_rejected(self):
+		serial = {"is_stock_item": 1, "has_serial_no": 1}
+		batch = {"is_stock_item": 1, "has_batch_no": 1, "create_new_batch": 1}
+		faulty = [
+			(serial, "serial_no_series", "-.####", "no letters or numbers before the running number"),
+			(serial, "serial_no_series", ".####", "no letters or numbers before the running number"),
+			(serial, "serial_no_series", "-", "no letters or numbers before the running number"),
+			(serial, "serial_no_series", "SN-####", "SN-.####"),
+			(serial, "serial_no_series", "SN.-####", "SN.-.####"),
+			(serial, "serial_no_series", "SN-.####.##", "more than one running number"),
+			(serial, "serial_no_series", "SN@.####", "cannot be used"),
+			(serial, "serial_no_series", "{item_code}-.####", "{item_code}.-"),
+			(serial, "serial_no_series", "{item_code.####", "missing an opening"),
+			(serial, "serial_no_series", "{item_cod}.-.####", "Did you mean <strong>{item_code}</strong>"),
+			(batch, "batch_number_series", "{item_code}.-.####", "Did you mean <strong>{item}</strong>"),
+			(batch, "batch_number_series", "-.####", "no letters or numbers before the running number"),
+			(batch, "batch_number_series", "{item_code}-.####", "Did you mean <strong>{item}</strong>"),
+		]
+
+		for properties, fieldname, series, expected in faulty:
+			with self.subTest(series=series, fieldname=fieldname):
+				item = frappe.new_doc("Item", item_group="Products", **properties)
+				item.item_code = frappe.generate_hash(length=16)
+				item.set(fieldname, series)
+				with self.assertRaises(frappe.ValidationError) as error:
+					item.insert()
+
+				self.assertIn("Serial Nos and Batches", str(error.exception))
+				self.assertIn(expected, str(error.exception))
+
+	def test_valid_serial_and_batch_series_are_accepted(self):
+		valid = [
+			"SN-.####",
+			" SN-.#### ",
+			"SN-",
+			"YYYY.-.####",
+			"{item_code}.-.####",
+			"SN-.#####.-.A",
+		]
+
+		for series in valid:
+			with self.subTest(series=series):
+				item = make_item(
+					properties={
+						"is_stock_item": 1,
+						"has_serial_no": 1,
+						"serial_no_series": series,
+						"has_batch_no": 1,
+						"create_new_batch": 1,
+						"batch_number_series": series.replace("item_code", "item"),
+					}
+				)
+				self.assertEqual(item.serial_no_series, series.strip())
+
+	def test_existing_item_with_faulty_series_cannot_be_saved(self):
+		item = make_item(properties={"is_stock_item": 1, "has_serial_no": 1, "serial_no_series": "TFS-.####"})
+		frappe.db.set_value("Item", item.name, "serial_no_series", "-.####")
+
+		item.reload()
+		item.description = "Changed"
+		self.assertRaises(frappe.ValidationError, item.save)
+
+		item.reload()
+		item.serial_no_series = "TFS-.####"
+		item.save()
 
 
 def set_item_variant_settings(fields):

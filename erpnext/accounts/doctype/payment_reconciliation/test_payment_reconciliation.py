@@ -16,6 +16,8 @@ from erpnext.accounts.doctype.sales_invoice.test_sales_invoice import create_sal
 from erpnext.accounts.party import get_party_account
 from erpnext.accounts.utils import get_fiscal_year
 from erpnext.buying.doctype.purchase_order.test_purchase_order import create_purchase_order
+from erpnext.controllers.sales_and_purchase_return import make_return_doc
+from erpnext.setup.doctype.employee.test_employee import make_employee
 from erpnext.stock.doctype.item.test_item import create_item
 
 test_dependencies = ["Item"]
@@ -143,6 +145,33 @@ class TestPaymentReconciliation(FrappeTestCase):
 				acc = frappe.get_doc("Account", name)
 			setattr(self, x.attribute, acc.name)
 
+	def test_allocation_cannot_exceed_invoice_balance(self):
+		pr = frappe.get_doc("Payment Reconciliation")
+		pr.append(
+			"invoices",
+			{"invoice_type": "Sales Invoice", "invoice_number": "INV-1", "outstanding_amount": 600},
+		)
+		for amounts in ([600], [1000], [400, 400], [300, 300]):
+			with self.subTest(amounts=amounts):
+				pr.set("allocation", [])
+				for amount in amounts:
+					pr.append(
+						"allocation",
+						{
+							"invoice_type": "Sales Invoice",
+							"invoice_number": "INV-1",
+							"amount": 1000,
+							"allocated_amount": amount,
+						},
+					)
+				if sum(amounts) > 600:
+					self.assertRaises(frappe.ValidationError, pr.validate_allocation)
+				else:
+					pr.validate_allocation()
+
+		pr.set("invoices", [])
+		self.assertRaises(frappe.ValidationError, pr.validate_allocation)
+
 	def create_sales_invoice(
 		self, qty=1, rate=100, posting_date=None, do_not_save=False, do_not_submit=False
 	):
@@ -155,6 +184,7 @@ class TestPaymentReconciliation(FrappeTestCase):
 		sinv = create_sales_invoice(
 			qty=qty,
 			rate=rate,
+			posting_date=posting_date,
 			company=self.company,
 			customer=self.customer,
 			item_code=self.item,
@@ -303,6 +333,35 @@ class TestPaymentReconciliation(FrappeTestCase):
 				},
 			],
 		)
+		return je
+
+	def create_employee_journal_entry(self, account, employee, amount, exchange_rate):
+		journal = self.create_journal_entry(account, self.bank, amount)
+		journal.multi_currency = exchange_rate != 1
+		journal.accounts[0].party_type = "Employee"
+		journal.accounts[0].party = employee
+		journal.accounts[0].exchange_rate = exchange_rate
+		journal.accounts[1].debit_in_account_currency *= exchange_rate
+		journal.accounts[1].credit_in_account_currency *= exchange_rate
+		return journal
+
+	def create_foreign_currency_journal_payment(self, debtors_account, exchange_rate):
+		je = self.create_journal_entry(self.bank, debtors_account, 100, nowdate())
+		je.multi_currency = 1
+		je.accounts[0].exchange_rate = 1
+		je.accounts[0].credit_in_account_currency = 0
+		je.accounts[0].credit = 0
+		je.accounts[0].debit_in_account_currency = 100 * exchange_rate
+		je.accounts[0].debit = 100 * exchange_rate
+		je.accounts[1].party_type = "Customer"
+		je.accounts[1].party = self.customer3
+		je.accounts[1].exchange_rate = exchange_rate
+		je.accounts[1].credit_in_account_currency = 100
+		je.accounts[1].credit = 100 * exchange_rate
+		je.accounts[1].debit_in_account_currency = 0
+		je.accounts[1].debit = 0
+		je.save()
+		je.submit()
 		return je
 
 	def create_cost_center(self):
@@ -633,6 +692,332 @@ class TestPaymentReconciliation(FrappeTestCase):
 		self.assertEqual(len(pr.get("invoices")), 0)
 		self.assertEqual(len(pr.get("payments")), 0)
 
+	def test_journal_reconciliation_updates_payment_schedule(self):
+		from erpnext.accounts.doctype.payment_entry.test_payment_entry import create_payment_terms_template
+
+		create_payment_terms_template()
+		si = self.create_sales_invoice(qty=1, rate=100, do_not_submit=True)
+		si.payment_terms_template = "Test Receivable Template"
+		si.set("payment_schedule", [])
+		si.save().submit()
+
+		je = self.create_journal_entry(self.bank, self.debit_to, 90)
+		je.accounts[1].party_type = "Customer"
+		je.accounts[1].party = self.customer
+		je.save().submit()
+
+		pr = self.create_payment_reconciliation()
+		pr.get_unreconciled_entries()
+		invoices = [x.as_dict() for x in pr.get("invoices") if x.invoice_number == si.name]
+		payments = [x.as_dict() for x in pr.get("payments") if x.reference_name == je.name]
+		pr.allocate_entries(frappe._dict({"invoices": invoices, "payments": payments}))
+		pr.reconcile()
+
+		# earliest term is cleared first
+		si.reload()
+		self.assertEqual(si.outstanding_amount, 10)
+		self.assertEqual([t.outstanding for t in si.payment_schedule], [0, 10])
+		self.assertEqual([t.paid_amount for t in si.payment_schedule], [84.75, 5.25])
+
+		unreconcile = frappe.get_doc(
+			{
+				"doctype": "Unreconcile Payment",
+				"company": self.company,
+				"voucher_type": je.doctype,
+				"voucher_no": je.name,
+			}
+		)
+		unreconcile.add_references()
+		unreconcile.save().submit()
+
+		si.reload()
+		self.assertEqual(si.outstanding_amount, 100)
+		self.assertEqual([t.outstanding for t in si.payment_schedule], [84.75, 15.25])
+		self.assertEqual([t.paid_amount for t in si.payment_schedule], [0, 0])
+
+	def make_invoice_with_terms(self, **kwargs):
+		from erpnext.accounts.doctype.payment_entry.test_payment_entry import create_payment_terms_template
+
+		create_payment_terms_template()
+		si = self.create_sales_invoice(do_not_submit=True, **kwargs)
+		si.payment_terms_template = "Test Receivable Template"
+		si.set("payment_schedule", [])
+		return si.save().submit()
+
+	def reconcile_invoice_with_journal(self, si):
+		pr = self.create_payment_reconciliation()
+		pr.get_unreconciled_entries()
+		invoices = [x.as_dict() for x in pr.get("invoices") if x.invoice_number == si.name]
+		payments = [x.as_dict() for x in pr.get("payments") if x.reference_type == "Journal Entry"]
+		pr.allocate_entries(frappe._dict({"invoices": invoices, "payments": payments}))
+		pr.reconcile()
+
+	def assert_schedule_matches_outstanding(self, si):
+		si.reload()
+		self.assertEqual(
+			flt(sum(t.outstanding for t in si.payment_schedule), 2), flt(si.outstanding_amount, 2)
+		)
+
+	def test_cancelling_reconciled_journal_restores_payment_schedule(self):
+		si = self.make_invoice_with_terms()
+		je = self.create_journal_entry(self.bank, self.debit_to, 90)
+		je.accounts[1].party_type = "Customer"
+		je.accounts[1].party = self.customer
+		je.save().submit()
+		self.reconcile_invoice_with_journal(si)
+		self.assert_schedule_matches_outstanding(si)
+
+		je.reload().cancel()
+		si.reload()
+		self.assertEqual(si.outstanding_amount, 100)
+		self.assertEqual([t.outstanding for t in si.payment_schedule], [84.75, 15.25])
+
+	def test_credit_note_reconciliation_updates_payment_schedule(self):
+		si = self.make_invoice_with_terms()
+		cn = make_return_doc("Sales Invoice", si.name)
+		cn.update_outstanding_for_self = 1
+		cn.items[0].rate = 50
+		cn.insert().submit()
+
+		pr = self.create_payment_reconciliation()
+		pr.get_unreconciled_entries()
+		invoices = [x.as_dict() for x in pr.get("invoices") if x.invoice_number == si.name]
+		payments = [x.as_dict() for x in pr.get("payments") if x.reference_name == cn.name]
+		pr.allocate_entries(frappe._dict({"invoices": invoices, "payments": payments}))
+		pr.reconcile()
+
+		self.assert_schedule_matches_outstanding(si)
+		self.assertEqual(si.outstanding_amount, 50)
+
+	def assert_schedule_rows_valid(self, si):
+		si.reload()
+		for term in si.payment_schedule:
+			self.assertGreaterEqual(term.outstanding, 0)
+			self.assertGreaterEqual(term.paid_amount, 0)
+			self.assertGreaterEqual(term.discounted_amount, 0)
+			self.assertEqual(
+				flt(term.paid_amount + term.discounted_amount + term.outstanding, 2),
+				flt(term.payment_amount, 2),
+			)
+
+	def test_cancelling_journal_then_term_payment_keeps_schedule_rows_valid(self):
+		si = self.make_invoice_with_terms()
+		je = self.create_journal_entry(self.bank, self.debit_to, 90)
+		je.accounts[1].party_type = "Customer"
+		je.accounts[1].party = self.customer
+		je.save().submit()
+		self.reconcile_invoice_with_journal(si)
+
+		pe = get_payment_entry(si.doctype, si.name)
+		pe.save().submit()
+		self.assert_schedule_rows_valid(si)
+
+		# the schedule does not know which terms the journal paid, so the split can be approximate here
+		je.reload().cancel()
+		self.assert_schedule_matches_outstanding(si)
+		self.assert_schedule_rows_valid(si)
+
+		pe.reload().cancel()
+		self.assert_schedule_rows_valid(si)
+		self.assertEqual([t.outstanding for t in si.payment_schedule], [84.75, 15.25])
+		self.assertEqual([t.paid_amount for t in si.payment_schedule], [0, 0])
+
+	def make_invoice_with_discounted_second_term(self):
+		from erpnext.accounts.doctype.payment_entry.test_payment_entry import create_payment_term
+
+		for term in ("_Test Term Without Discount", "_Test Term With Discount"):
+			create_payment_term(term)
+		if not frappe.db.exists("Payment Terms Template", "_Test Template With Discount On Second Term"):
+			frappe.get_doc(
+				{
+					"doctype": "Payment Terms Template",
+					"template_name": "_Test Template With Discount On Second Term",
+					"allocate_payment_based_on_payment_terms": 1,
+					"terms": [
+						{
+							"payment_term": "_Test Term Without Discount",
+							"invoice_portion": 50,
+							"due_date_based_on": "Day(s) after invoice date",
+							"credit_days": 15,
+						},
+						{
+							"payment_term": "_Test Term With Discount",
+							"invoice_portion": 50,
+							"due_date_based_on": "Day(s) after invoice date",
+							"credit_days": 45,
+							"discount_type": "Percentage",
+							"discount": 10,
+							"discount_validity_based_on": "Day(s) after invoice date",
+							"discount_validity": 30,
+						},
+					],
+				}
+			).insert()
+		write_off_account = frappe.get_cached_value("Company", self.company, "write_off_account")
+		frappe.db.set_value("Company", self.company, "default_discount_account", write_off_account)
+
+		si = self.create_sales_invoice(rate=200, do_not_submit=True)
+		si.payment_terms_template = "_Test Template With Discount On Second Term"
+		si.set("payment_schedule", [])
+		si.save().submit()
+		return si
+
+	def test_unreconciling_discounted_payment_restores_payment_schedule(self):
+		si = self.make_invoice_with_discounted_second_term()
+		pe = get_payment_entry(si.doctype, si.name)
+		pe.save().submit()
+		si.reload()
+		self.assertEqual(si.outstanding_amount, 0)
+		self.assertEqual([t.discounted_amount for t in si.payment_schedule], [0, 20])
+
+		unreconcile = frappe.get_doc(
+			{
+				"doctype": "Unreconcile Payment",
+				"company": self.company,
+				"voucher_type": pe.doctype,
+				"voucher_no": pe.name,
+			}
+		)
+		unreconcile.add_references()
+		unreconcile.save().submit()
+
+		self.assert_schedule_matches_outstanding(si)
+		self.assert_schedule_rows_valid(si)
+		self.assertEqual(si.outstanding_amount, 200)
+		self.assertEqual([t.outstanding for t in si.payment_schedule], [100, 100])
+		self.assertEqual([t.paid_amount for t in si.payment_schedule], [0, 0])
+		self.assertEqual([t.discounted_amount for t in si.payment_schedule], [0, 0])
+
+		# the invoice can be paid in full again
+		pe = get_payment_entry(si.doctype, si.name)
+		pe.save().submit()
+		self.assert_schedule_matches_outstanding(si)
+		self.assertEqual(si.outstanding_amount, 0)
+
+	def test_cancelling_journal_then_discounted_term_payment_keeps_schedule_rows_valid(self):
+		si = self.make_invoice_with_discounted_second_term()
+
+		je = self.create_journal_entry(self.bank, self.debit_to, 100)
+		je.accounts[1].party_type = "Customer"
+		je.accounts[1].party = self.customer
+		je.save().submit()
+		self.reconcile_invoice_with_journal(si)
+
+		# pays the second term with a discount
+		pe = get_payment_entry(si.doctype, si.name)
+		pe.save().submit()
+		self.assert_schedule_rows_valid(si)
+
+		je.reload().cancel()
+		self.assert_schedule_matches_outstanding(si)
+		self.assert_schedule_rows_valid(si)
+
+		pe.reload().cancel()
+		self.assert_schedule_rows_valid(si)
+		self.assertEqual([t.outstanding for t in si.payment_schedule], [100, 100])
+		self.assertEqual([t.discounted_amount for t in si.payment_schedule], [0, 0])
+
+	def test_journal_reconciliation_after_partial_payment_against_first_term(self):
+		si = self.make_invoice_with_terms()
+		pe = get_payment_entry(si.doctype, si.name, party_amount=50)
+		pe.references = pe.references[:1]
+		pe.references[0].allocated_amount = 50
+		pe.save().submit()
+		self.assert_schedule_matches_outstanding(si)
+
+		je = self.create_journal_entry(self.bank, self.debit_to, 20)
+		je.accounts[1].party_type = "Customer"
+		je.accounts[1].party = self.customer
+		je.save().submit()
+		self.reconcile_invoice_with_journal(si)
+		self.assert_schedule_matches_outstanding(si)
+		self.assertEqual(si.outstanding_amount, 30)
+
+		pe.reload().cancel()
+		self.assert_schedule_matches_outstanding(si)
+		self.assertEqual(si.outstanding_amount, 80)
+
+	def test_foreign_currency_reconciliation_keeps_base_amounts_of_payment_schedule(self):
+		from erpnext.accounts.doctype.payment_entry.test_payment_entry import create_payment_terms_template
+
+		create_payment_terms_template()
+		si = self.create_sales_invoice(do_not_save=True, do_not_submit=True)
+		si.customer, si.currency, si.conversion_rate = self.customer3, "EUR", 80
+		si.debit_to = self.debtors_eur
+		si.payment_terms_template = "Test Receivable Template"
+		si.set("payment_schedule", [])
+		si.save().submit()
+
+		schedule_before = [frappe._dict(t.as_dict()) for t in si.payment_schedule]
+		je = self.create_journal_entry(self.bank, self.debtors_eur, 100, nowdate())
+		je.multi_currency = 1
+		je.accounts[0].update({"exchange_rate": 1, "debit_in_account_currency": 7200, "debit": 7200})
+		je.accounts[0].update({"credit_in_account_currency": 0, "credit": 0})
+		je.accounts[1].update({"party_type": "Customer", "party": self.customer3, "exchange_rate": 80})
+		je.accounts[1].update({"credit_in_account_currency": 90, "credit": 7200, "debit": 0})
+		je.accounts[1].debit_in_account_currency = 0
+		je.save().submit()
+
+		pr = self.create_payment_reconciliation()
+		pr.party, pr.receivable_payable_account = self.customer3, self.debtors_eur
+		pr.get_unreconciled_entries()
+		pr.allocate_entries(
+			frappe._dict(
+				{
+					"invoices": [x.as_dict() for x in pr.get("invoices")],
+					"payments": [x.as_dict() for x in pr.get("payments")],
+				}
+			)
+		)
+		pr.reconcile()
+
+		si.reload()
+		self.assertEqual(si.outstanding_amount, 10)
+		for before, term in zip(schedule_before, si.payment_schedule, strict=True):
+			# the company-currency amounts move by the transaction-currency change times the rate
+			change = before.outstanding - term.outstanding
+			self.assertEqual(flt(before.base_outstanding - term.base_outstanding, 2), flt(change * 80, 2))
+			self.assertEqual(flt(term.base_paid_amount, 2), flt(term.paid_amount * 80, 2))
+
+	def test_foreign_currency_journal_reconciliation_updates_payment_schedule(self):
+		from erpnext.accounts.doctype.payment_entry.test_payment_entry import create_payment_terms_template
+
+		create_payment_terms_template()
+		si = self.create_sales_invoice(do_not_save=True, do_not_submit=True)
+		si.customer, si.currency, si.conversion_rate = self.customer3, "EUR", 80
+		si.debit_to = self.debtors_eur
+		si.payment_terms_template = "Test Receivable Template"
+		si.set("payment_schedule", [])
+		si.save().submit()
+		self.create_foreign_currency_journal_payment(self.debtors_eur, 85)
+
+		pr = self.create_payment_reconciliation()
+		pr.party = self.customer3
+		pr.receivable_payable_account = self.debtors_eur
+		pr.get_unreconciled_entries()
+		pr.allocate_entries(
+			frappe._dict(
+				{
+					"invoices": [x.as_dict() for x in pr.get("invoices")],
+					"payments": [x.as_dict() for x in pr.get("payments")],
+				}
+			)
+		)
+		pr.reconcile()
+
+		# the rate difference (80 -> 85) is booked to the exchange gain/loss account against the invoice
+		gain_loss_account = frappe.get_cached_value("Company", self.company, "exchange_gain_loss_account")
+		invoice_journals = frappe.get_all(
+			"Journal Entry Account", filters={"reference_name": si.name, "docstatus": 1}, pluck="parent"
+		)
+		self.assertTrue(
+			frappe.db.exists(
+				"Journal Entry Account", {"parent": ["in", invoice_journals], "account": gain_loss_account}
+			)
+		)
+		self.assert_schedule_matches_outstanding(si)
+		self.assertEqual(si.outstanding_amount, 0)
+
 	def test_negative_debit_or_credit_journal_against_invoice(self):
 		transaction_date = nowdate()
 		amount = 100
@@ -668,6 +1053,115 @@ class TestPaymentReconciliation(FrappeTestCase):
 		# check PR tool output
 		self.assertEqual(len(pr.get("invoices")), 0)
 		self.assertEqual(len(pr.get("payments")), 0)
+
+	def test_employee_journals_use_selected_account_type(self):
+		gain_account = loss_account = frappe.get_cached_value(
+			"Company", self.company, "exchange_gain_loss_account"
+		)
+		cases = (
+			(self.debit_to, 7500, 1, 1, None),
+			(self.creditors, -7500, 1, 1, None),
+			(self.debtors_eur, 7500, 80, 85, gain_account),
+			(self.debtors_eur, 7500, 85, 80, loss_account),
+			(self.creditors_usd, -7500, 80, 85, loss_account),
+			(self.creditors_usd, -7500, 85, 80, gain_account),
+		)
+
+		for index, (account, amount, invoice_rate, payment_rate, difference_account) in enumerate(cases):
+			with self.subTest(account=account, invoice_rate=invoice_rate, payment_rate=payment_rate):
+				employee = make_employee(
+					f"test_payment_reconciliation_employee_{index}@example.com", company=self.company
+				)
+				invoice = self.create_employee_journal_entry(account, employee, amount, invoice_rate)
+				invoice.insert().submit()
+
+				pr = frappe.new_doc("Payment Reconciliation")
+				pr.company = self.company
+				pr.party_type = "Employee"
+				pr.party = employee
+				pr.receivable_payable_account = account
+				pr.get_unreconciled_entries()
+				self.assertEqual(
+					[(row.invoice_number, row.outstanding_amount) for row in pr.invoices],
+					[(invoice.name, 7500)],
+				)
+				self.assertFalse(pr.payments)
+
+				settlement = self.create_employee_journal_entry(account, employee, -amount, invoice_rate)
+				settlement.accounts[0].reference_type = "Journal Entry"
+				settlement.accounts[0].reference_name = invoice.name
+				settlement.insert().submit()
+				pr.get_unreconciled_entries()
+				self.assertFalse(pr.invoices)
+				self.assertFalse(pr.payments)
+
+				settlement.cancel()
+				pr.get_unreconciled_entries()
+				self.assertEqual(pr.invoices[0].outstanding_amount, 7500)
+				self.assertFalse(pr.payments)
+
+				payment = self.create_employee_journal_entry(account, employee, -amount / 3, payment_rate)
+				payment.insert().submit()
+				pr.get_unreconciled_entries()
+				self.assertEqual(
+					[(row.reference_name, row.amount) for row in pr.payments], [(payment.name, 2500)]
+				)
+				pr.allocate_entries(
+					{
+						"invoices": [row.as_dict() for row in pr.invoices],
+						"payments": [row.as_dict() for row in pr.payments],
+					}
+				)
+				self.assertEqual(
+					pr.allocation[0].difference_amount,
+					2500 * (payment_rate - invoice_rate) * (1 if amount > 0 else -1),
+				)
+				if difference_account:
+					self.assertEqual(pr.allocation[0].difference_account, difference_account)
+				pr.reconcile()
+				self.assertEqual(pr.invoices[0].outstanding_amount, 5000)
+				self.assertFalse(pr.payments)
+				party_gl_entries = frappe.get_all(
+					"GL Entry",
+					filters={
+						"account": account,
+						"party_type": "Employee",
+						"party": employee,
+						"is_cancelled": 0,
+					},
+					fields=["debit", "credit"],
+				)
+				self.assertEqual(
+					sum(row.debit - row.credit for row in party_gl_entries),
+					(amount - amount / 3) * invoice_rate,
+				)
+				self.assertEqual(
+					frappe.db.get_value(
+						"Payment Ledger Entry",
+						{"account": account, "party_type": "Employee", "party": employee, "delinked": 0},
+						"sum(amount_in_account_currency)",
+					),
+					5000,
+				)
+
+				payment.reload().cancel()
+				pr.get_unreconciled_entries()
+				self.assertEqual(pr.invoices[0].outstanding_amount, 7500)
+				self.assertFalse(pr.payments)
+				party_gl_entries = frappe.get_all(
+					"GL Entry",
+					filters={
+						"account": account,
+						"party_type": "Employee",
+						"party": employee,
+						"is_cancelled": 0,
+					},
+					fields=["debit", "credit"],
+				)
+				self.assertEqual(
+					sum(row.debit - row.credit for row in party_gl_entries),
+					amount * invoice_rate,
+				)
 
 	def test_journal_against_journal(self):
 		transaction_date = nowdate()
@@ -1465,8 +1959,7 @@ class TestPaymentReconciliation(FrappeTestCase):
 		pe.references = []
 		pe.save().submit()
 
-		# unallocated_amount will have some rounding loss - 26.749950
-		self.assertNotEqual(pe.unallocated_amount, 26.75)
+		self.assertEqual(pe.unallocated_amount, 26.75)
 
 		pr = frappe.get_doc("Payment Reconciliation")
 		pr.company = self.company
@@ -1482,6 +1975,75 @@ class TestPaymentReconciliation(FrappeTestCase):
 
 		# Should not raise frappe.exceptions.ValidationError: Payment Entry has been modified after you pulled it. Please pull it again.
 		pr.reconcile()
+
+	@change_settings("System Settings", {"currency_precision": 2})
+	def test_allocate_entries_rounds_running_balance_to_currency_precision(self):
+		pr = frappe.new_doc("Payment Reconciliation")
+		pr.company = self.company
+		pr.party_type = "Customer"
+		pr.party = self.customer
+		pr.receivable_payable_account = self.debit_to
+		pr.set("invoices", [{"invoice_number": "INV-1"}])
+		pr.set("payments", [{"reference_name": "PAY-1"}])
+
+		invoices = [
+			{
+				"invoice_type": "Sales Invoice",
+				"invoice_number": "INV-1",
+				"outstanding_amount": 17592.415,
+				"currency": "INR",
+			},
+		]
+		payments = [
+			{
+				"reference_type": "Payment Entry",
+				"reference_name": "PAY-1",
+				"amount": 18230,
+				"currency": "INR",
+			}
+		]
+
+		pr.allocate_entries(frappe._dict({"invoices": invoices, "payments": payments}))
+
+		self.assertEqual(payments[0]["amount"], flt(637.585, 2))
+
+	@change_settings("System Settings", {"currency_precision": "", "use_number_format_from_currency": 1})
+	def test_allocate_entries_rounds_running_balance_to_account_currency_precision(self):
+		account_currency = frappe.get_cached_value("Account", self.debit_to, "account_currency")
+		original_number_format = frappe.db.get_value("Currency", account_currency, "number_format")
+		frappe.db.set_value("Currency", account_currency, "number_format", "#,###.###")
+		self.addCleanup(
+			frappe.db.set_value, "Currency", account_currency, "number_format", original_number_format
+		)
+
+		pr = frappe.new_doc("Payment Reconciliation")
+		pr.company = self.company
+		pr.party_type = "Customer"
+		pr.party = self.customer
+		pr.receivable_payable_account = self.debit_to
+		pr.set("invoices", [{"invoice_number": "INV-1"}])
+		pr.set("payments", [{"reference_name": "PAY-1"}])
+
+		invoices = [
+			{
+				"invoice_type": "Sales Invoice",
+				"invoice_number": "INV-1",
+				"outstanding_amount": 17592.415,
+				"currency": account_currency,
+			},
+		]
+		payments = [
+			{
+				"reference_type": "Payment Entry",
+				"reference_name": "PAY-1",
+				"amount": 18230,
+				"currency": account_currency,
+			}
+		]
+
+		pr.allocate_entries(frappe._dict({"invoices": invoices, "payments": payments}))
+
+		self.assertEqual(payments[0]["amount"], flt(637.585, 3))
 
 	def test_reverse_payment_against_payment_for_supplier(self):
 		"""
@@ -2146,7 +2708,7 @@ class TestPaymentReconciliation(FrappeTestCase):
 		pr.reconcile()
 
 		si.reload()
-		self.assertEqual(si.status, "Partly Paid")
+		self.assertEqual(si.status, "Overdue")
 		# check PR tool output post reconciliation
 		self.assertEqual(len(pr.get("invoices")), 1)
 		self.assertEqual(pr.get("invoices")[0].get("outstanding_amount"), 120)
@@ -2435,6 +2997,86 @@ class TestPaymentReconciliation(FrappeTestCase):
 		self.assertEqual(flt(pr.allocation[0].get("difference_amount")), -5000.0)
 		pr.reconcile()
 
+	def test_foreign_currency_reverse_payment_entry_gain_for_supplier(self):
+		transaction_date = nowdate()
+		self.supplier = "_Test Supplier USD"
+		amount = 100
+		department = frappe.db.get_value("Department", {"company": self.company, "is_group": 0}, "name")
+
+		# Pay USD 100 at an exchange rate of 90.
+		pe = self.create_payment_entry(amount=amount, posting_date=transaction_date)
+		pe.payment_type = "Pay"
+		pe.party_type = "Supplier"
+		pe.party = self.supplier
+		pe.paid_from = self.cash
+		pe.paid_from_account_currency = "INR"
+		pe.target_exchange_rate = 90
+		pe.paid_amount = 90 * amount
+		pe.received_amount = amount
+		pe.paid_to = self.creditors_usd
+		pe.paid_to_account_currency = "USD"
+		pe.department = department
+		pe = pe.save().submit()
+
+		# Receive USD 100 from the supplier at an exchange rate of 100.
+		reverse_pe = self.create_payment_entry(amount=amount, posting_date=transaction_date)
+		reverse_pe.payment_type = "Receive"
+		reverse_pe.party_type = "Supplier"
+		reverse_pe.party = self.supplier
+		reverse_pe.paid_from = self.creditors_usd
+		reverse_pe.paid_from_account_currency = "USD"
+		reverse_pe.source_exchange_rate = 100
+		reverse_pe.paid_amount = amount
+		reverse_pe.received_amount = 100 * amount
+		reverse_pe.paid_to = self.cash
+		reverse_pe.paid_to_account_currency = "INR"
+		reverse_pe.department = department
+		reverse_pe = reverse_pe.save().submit()
+
+		pr = self.create_payment_reconciliation(party_is_customer=False)
+		pr.party = self.supplier
+		pr.receivable_payable_account = self.creditors_usd
+		pr.get_unreconciled_entries()
+		invoices = [invoice.as_dict() for invoice in pr.invoices]
+		payments = [payment.as_dict() for payment in pr.payments]
+		pr.allocate_entries(frappe._dict({"invoices": invoices, "payments": payments}))
+		for row in pr.allocation:
+			row.department = department
+
+		self.assertEqual(flt(pr.allocation[0].difference_amount), 1000)
+		pr.reconcile()
+
+		gain_loss_journal = frappe.db.get_value(
+			"Journal Entry Account",
+			{
+				"reference_type": reverse_pe.doctype,
+				"reference_name": reverse_pe.name,
+				"party": self.supplier,
+				"docstatus": 1,
+			},
+			"parent",
+		)
+		party_row = frappe.db.get_value(
+			"Journal Entry Account",
+			{"parent": gain_loss_journal, "party": self.supplier},
+			["debit", "credit"],
+			as_dict=True,
+		)
+		self.assertEqual(flt(party_row.debit), 1000)
+		self.assertEqual(flt(party_row.credit), 0)
+
+		party_gl_entries = frappe.get_all(
+			"GL Entry",
+			filters={
+				"voucher_no": ["in", [pe.name, reverse_pe.name, gain_loss_journal]],
+				"account": self.creditors_usd,
+				"party": self.supplier,
+				"is_cancelled": 0,
+			},
+			fields=["debit", "credit"],
+		)
+		self.assertEqual(flt(sum(row.debit - row.credit for row in party_gl_entries)), 0)
+
 	def test_foreign_currency_reverse_journal_entry_against_journal_entry_for_customer(self):
 		transaction_date = nowdate()
 		customer = self.customer3
@@ -2539,6 +3181,115 @@ class TestPaymentReconciliation(FrappeTestCase):
 		# Check the difference_amount is a gain of 5000
 		self.assertEqual(flt(pr.allocation[0].difference_amount), 5000.0)
 		pr.reconcile()
+
+	def test_cr_note_split_across_invoices_floating_point_precision(self):
+		"""Regression: when a credit note is split across multiple invoices, floating-point
+		arithmetic (150 - 8.45 - 90.72 = 50.83000000000001) must not cause reconcile() to fail.
+
+		The test environment rounds INR totals to whole rupees (smallest_currency_fraction_value=0),
+		so the invoices are created with round-number totals (100, 200, 100) and then partially paid
+		down to the decimal outstanding amounts (8.45, 90.72, 72.57) via payment entries.
+		"""
+		from erpnext.accounts.doctype.payment_entry.payment_entry import get_payment_entry
+
+		# Create invoices on different posting dates to control sort-order in Payment Reconciliation
+		# (invoices are sorted by posting_date ascending, so si_a is processed first).
+		# Processing order 8.45 → 90.72 → 72.57 produces the float chain:
+		#   150 - 8.45 = 141.55  →  141.55 - 90.72 = 50.83000000000001
+		# The last allocation row will therefore carry allocated_amount = 50.83000000000001.
+		si_a = self.create_sales_invoice(qty=1, rate=100, posting_date=add_days(nowdate(), -2))
+		si_b = self.create_sales_invoice(qty=1, rate=200, posting_date=add_days(nowdate(), -1))
+		si_c = self.create_sales_invoice(qty=1, rate=100, posting_date=nowdate())
+
+		# Partially pay each invoice so the remaining outstanding is a clean decimal value.
+		# INR rounds the invoice total to a whole rupee, so we achieve decimal outstandings
+		# by subtracting a decimal-valued payment from the integer total:
+		#   100 - 91.55 = 8.45
+		#   200 - 109.28 = 90.72
+		#   100 - 27.43 = 72.57
+		for si, partial_paid in ((si_a, 91.55), (si_b, 109.28), (si_c, 27.43)):
+			pe = get_payment_entry(si.doctype, si.name)
+			pe.paid_amount = partial_paid
+			pe.received_amount = partial_paid
+			pe.references[0].allocated_amount = partial_paid
+			pe.save().submit()
+
+		cr_note = self.create_sales_invoice(
+			qty=-1, rate=150, posting_date=nowdate(), do_not_save=True, do_not_submit=True
+		)
+		cr_note.is_return = 1
+		cr_note = cr_note.save().submit()
+
+		pr = self.create_payment_reconciliation()
+		# Widen date range so all three invoices (oldest is -2 days) are fetched
+		pr.from_invoice_date = add_days(nowdate(), -2)
+		pr.to_invoice_date = nowdate()
+		pr.from_payment_date = nowdate()
+		pr.to_payment_date = nowdate()
+
+		pr.get_unreconciled_entries()
+		self.assertEqual(len(pr.invoices), 3)
+		self.assertEqual(len(pr.payments), 1)
+
+		invoices = [x.as_dict() for x in pr.invoices]
+		payments = [x.as_dict() for x in pr.payments]
+		pr.allocate_entries(frappe._dict({"invoices": invoices, "payments": payments}))
+
+		# Credit note (150) covers all of si_a (8.45) and si_b (90.72), then partially si_c
+		self.assertEqual(len(pr.allocation), 3)
+		last_row = pr.allocation[-1]
+		# Last allocated amount should be ~50.83 (possibly 50.83000000000001 due to float arithmetic)
+		self.assertAlmostEqual(flt(last_row.allocated_amount), 50.83, places=2)
+
+		# reconcile() must not raise "has been modified after you pulled it" due to float imprecision
+		pr.reconcile()
+
+		si_a.reload()
+		si_b.reload()
+		si_c.reload()
+		self.assertEqual(si_a.outstanding_amount, 0)
+		self.assertEqual(si_b.outstanding_amount, 0)
+		# si_c is only partially settled: 72.57 - 50.83 = 21.74
+		self.assertAlmostEqual(si_c.outstanding_amount, 21.74, places=2)
+
+	def test_payment_reconciliation_limits_validation(self):
+		pr = self.create_payment_reconciliation()
+
+		# Negative invoice limit must raise ValidationError
+		pr.invoice_limit = -1
+		pr.payment_limit = 10
+		with self.assertRaisesRegex(frappe.ValidationError, "Invoice Limit must be a non-negative integer"):
+			pr.get_unreconciled_entries()
+
+		# Invalid invoice limit string must raise ValidationError
+		pr.invoice_limit = "not-an-int"
+		with self.assertRaisesRegex(frappe.ValidationError, "Invoice Limit must be a non-negative integer"):
+			pr.get_unreconciled_entries()
+
+		# Negative payment limit must raise ValidationError
+		pr.invoice_limit = 10
+		pr.payment_limit = -1
+		with self.assertRaisesRegex(frappe.ValidationError, "Payment Limit must be a non-negative integer"):
+			pr.get_unreconciled_entries()
+
+		# Invalid payment limit string must raise ValidationError
+		pr.payment_limit = "not-an-int"
+		with self.assertRaisesRegex(frappe.ValidationError, "Payment Limit must be a non-negative integer"):
+			pr.get_unreconciled_entries()
+
+		# Zero limit should be accepted without error (fetches all entries)
+		pr.invoice_limit = 0
+		pr.payment_limit = 0
+		pr.get_unreconciled_entries()
+		self.assertEqual(pr.invoice_limit, 0)
+		self.assertEqual(pr.payment_limit, 0)
+
+		# Valid string integers should be normalized to int
+		pr.invoice_limit = "15"
+		pr.payment_limit = "25"
+		pr.get_unreconciled_entries()
+		self.assertEqual(pr.invoice_limit, 15)
+		self.assertEqual(pr.payment_limit, 25)
 
 
 def make_customer(customer_name, currency=None):

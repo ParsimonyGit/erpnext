@@ -4,7 +4,7 @@
 import frappe
 from frappe import qb
 from frappe.tests.utils import FrappeTestCase, change_settings
-from frappe.utils import flt, today
+from frappe.utils import add_days, flt, today
 
 from erpnext.accounts.doctype.sales_invoice.test_sales_invoice import create_sales_invoice
 from erpnext.accounts.report.general_ledger.general_ledger import execute
@@ -12,6 +12,36 @@ from erpnext.controllers.sales_and_purchase_return import make_return_doc
 
 
 class TestGeneralLedger(FrappeTestCase):
+	def test_snapshot_reports_use_live_data_for_restricted_users(self):
+		from importlib import import_module
+		from unittest.mock import patch
+
+		from erpnext.tests.permission_test_utils import as_user, make_fenced_user
+
+		class SnapshotReached(Exception):
+			pass
+
+		restricted = make_fenced_user(
+			"gl-snapshot-fenced@example.com", ["Accounts User"], [("Company", "_Test Company")]
+		)
+		unrestricted = make_fenced_user("gl-snapshot-open@example.com", ["Accounts User"])
+		for report in ("general_ledger", "balance_sheet", "profit_and_loss_statement", "trial_balance"):
+			module = import_module(f"erpnext.accounts.report.{report}.{report}")
+			for user, expect_live in ((restricted, True), (unrestricted, False)):
+				with (
+					as_user(user),
+					patch.object(module, "execute", return_value="live") as live,
+					patch(
+						"frappe.database.duckdb.database.get_latest_sync", side_effect=SnapshotReached
+					) as sync,
+				):
+					try:
+						result = module.execute_snapshot_report(frappe._dict(company="_Test Company"))
+					except SnapshotReached:
+						result = "snapshot"
+				self.assertEqual(result, "live" if expect_live else "snapshot", f"{report} as {user}")
+				self.assertEqual((live.called, sync.called), (expect_live, not expect_live))
+
 	def setUp(self):
 		self.company = "_Test Company"
 		self.clear_old_entries()
@@ -332,3 +362,100 @@ class TestGeneralLedger(FrappeTestCase):
 		)
 		actual = set([x.voucher_no for x in data if x.voucher_no])
 		self.assertEqual(expected, actual)
+
+	def test_accounts_user_can_run_report(self):
+		from frappe.desk.query_report import generate_report_result
+
+		from erpnext.tests.permission_test_utils import as_user, make_fenced_user
+
+		create_sales_invoice(company=self.company)
+		user = make_fenced_user("gl-accounts-user@example.com", ["Accounts User"])
+		filters = {
+			"company": self.company,
+			"from_date": today(),
+			"to_date": today(),
+			"categorize_by": "Categorize by Voucher (Consolidated)",
+		}
+		with as_user(user):
+			result = generate_report_result(frappe.get_doc("Report", "General Ledger"), filters, user)
+
+		self.assertTrue(result["result"])
+
+	def test_categorize_by_party_separates_party_types(self):
+		self.clear_old_entries()
+		party = "_Test Customer"
+		if not frappe.db.exists("Supplier", party):
+			frappe.get_doc(
+				doctype="Supplier", supplier_name=party, supplier_group="_Test Supplier Group"
+			).insert(set_name=party)
+		opening_date, period_date = add_days(today(), -60), today()
+		self.make_party_journal_entry("Debtors - _TC", "Customer", party, 1000, opening_date)
+		self.make_party_journal_entry("Debtors - _TC", "Customer", party, 200, period_date)
+		self.make_party_journal_entry("Creditors - _TC", "Supplier", party, -400, opening_date)
+		self.make_party_journal_entry("Creditors - _TC", "Supplier", party, -50, period_date)
+
+		filters = frappe._dict(
+			company=self.company,
+			from_date=add_days(today(), -30),
+			to_date=today(),
+			categorize_by="Categorize by Party",
+		)
+		closing_rows = [r for r in execute(filters)[1] if r.get("account") == "'Closing (Opening + Total)'"]
+
+		# one closing row per party type, then the grand closing
+		self.assertEqual(sorted(r["debit"] - r["credit"] for r in closing_rows[:-1]), [-450, 1200])
+
+	def make_party_journal_entry(self, account, party_type, party, amount, posting_date):
+		from erpnext.accounts.doctype.journal_entry.test_journal_entry import make_journal_entry
+
+		jv = make_journal_entry(account, "_Test Bank - _TC", amount, posting_date=posting_date, save=False)
+		jv.accounts[0].update({"party_type": party_type, "party": party})
+		jv.insert()
+		jv.submit()
+		return jv
+
+	def test_convert_at_reporting_date_rate_for_foreign_currency_account(self):
+		from erpnext.accounts.report import utils as report_utils
+
+		account = frappe.get_doc(
+			doctype="Account",
+			account_name="Test USD Account for Reporting Date Rate",
+			company=self.company,
+			parent_account="Bank Accounts - _TC",
+			account_type="Bank",
+			account_currency="USD",
+		).insert(ignore_if_duplicate=True)
+		jv = frappe.new_doc(
+			"Journal Entry", posting_date=add_days(today(), -10), company=self.company, multi_currency=1
+		)
+		jv.append(
+			"accounts", {"account": account.name, "debit_in_account_currency": 100, "exchange_rate": 80}
+		)
+		jv.append("accounts", {"account": "Cash - _TC", "credit_in_account_currency": 8000})
+		jv.submit()
+
+		frappe.db.delete("Currency Exchange", {"from_currency": "USD", "to_currency": "INR"})
+		frappe.get_doc(
+			doctype="Currency Exchange",
+			date=today(),
+			from_currency="USD",
+			to_currency="INR",
+			exchange_rate=100,
+		).insert()
+		exchange_rates = getattr(report_utils, "__exchange_rates")
+		exchange_rates.clear()
+		self.addCleanup(exchange_rates.clear)
+
+		filters = frappe._dict(
+			company=self.company,
+			from_date=add_days(today(), -5),
+			to_date=today(),
+			account=[account.name],
+		)
+		opening = next(r for r in execute(filters)[1] if r.get("account") == "'Opening'")
+		self.assertEqual(opening["debit"], 100)
+
+		filters.update(convert_at_reporting_date_rate=1, presentation_currency=None)
+		opening = next(r for r in execute(filters)[1] if r.get("account") == "'Opening'")
+		self.assertEqual(opening["debit"], 80)
+		self.assertEqual(opening["presentation_currency"], "USD")

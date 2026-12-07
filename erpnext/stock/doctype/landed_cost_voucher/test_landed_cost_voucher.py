@@ -2,6 +2,8 @@
 # License: GNU General Public License v3. See license.txt
 
 
+from unittest.mock import patch
+
 import frappe
 from frappe.tests.utils import FrappeTestCase
 from frappe.utils import add_days, add_to_date, flt, now, nowtime, today
@@ -22,6 +24,305 @@ from erpnext.stock.serial_batch_bundle import SerialNoValuation
 
 
 class TestLandedCostVoucher(FrappeTestCase):
+	def test_landed_cost_uses_discounted_purchase_values(self):
+		for make_purchase in (make_purchase_receipt, make_purchase_invoice):
+			for apply_discount_on in ("Net Total", "Grand Total"):
+				with self.subTest(purchase=make_purchase.__name__, apply_discount_on=apply_discount_on):
+					lcv = frappe.new_doc("Landed Cost Voucher")
+					lcv.company = "_Test Company"
+					lcv.distribute_charges_based_on = "Amount"
+					for discount in (40, 0, 100):
+						purchase = make_purchase(qty=2, rate=100, update_stock=1, do_not_save=True)
+						purchase.apply_discount_on = apply_discount_on
+						purchase.additional_discount_percentage = discount
+						purchase.items[0].allow_zero_valuation_rate = 1
+						purchase.insert()
+						purchase.submit()
+						lcv.append(
+							"purchase_receipts",
+							{
+								"receipt_document_type": purchase.doctype,
+								"receipt_document": purchase.name,
+							},
+						)
+
+					lcv.get_items_from_purchase_receipts()
+					self.assertEqual([item.amount for item in lcv.items], [120, 200, 0])
+					self.assertEqual([item.rate for item in lcv.items], [60, 100, 0])
+					lcv.append("taxes", {"amount": 80})
+					lcv.total_taxes_and_charges = 80
+					lcv.set_applicable_charges_on_item()
+					self.assertEqual([item.applicable_charges for item in lcv.items], [30, 50, 0])
+
+	def test_landed_cost_rejects_offsetting_purchase_and_return_amounts(self):
+		for make_purchase in (make_purchase_receipt, make_purchase_invoice):
+			with self.subTest(purchase=make_purchase.__name__):
+				purchase = make_purchase(qty=2, rate=100, update_stock=1, do_not_save=True)
+				purchase.apply_discount_on = "Grand Total"
+				purchase.additional_discount_percentage = 50
+				purchase.insert()
+				purchase.submit()
+				original = make_purchase(qty=1, rate=100, update_stock=1)
+				purchase_return = make_purchase(
+					qty=-1, rate=100, update_stock=1, is_return=1, return_against=original.name
+				)
+				lcv = make_landed_cost_voucher(
+					receipt_document_type=purchase.doctype,
+					receipt_document=purchase.name,
+					charges=80,
+					do_not_save=True,
+				)
+				lcv.append(
+					"purchase_receipts",
+					{
+						"receipt_document_type": purchase_return.doctype,
+						"receipt_document": purchase_return.name,
+					},
+				)
+				lcv.get_items_from_purchase_receipts()
+				self.assertEqual([item.amount for item in lcv.items], [100, -100])
+				with self.assertRaisesRegex(frappe.ValidationError, "of all items is zero"):
+					lcv.insert()
+				lcv.distribute_charges_based_on = "Qty"
+				lcv.insert()
+				self.assertEqual([item.applicable_charges for item in lcv.items], [160, -80])
+
+	def test_landed_cost_rejects_fully_discounted_purchase(self):
+		for make_purchase in (make_purchase_receipt, make_purchase_invoice):
+			with self.subTest(purchase=make_purchase.__name__):
+				purchase = make_purchase(qty=2, rate=100, update_stock=1, do_not_save=True)
+				purchase.apply_discount_on = "Net Total"
+				purchase.additional_discount_percentage = 100
+				purchase.items[0].allow_zero_valuation_rate = 1
+				purchase.insert()
+				purchase.submit()
+				lcv = make_landed_cost_voucher(
+					receipt_document_type=purchase.doctype,
+					receipt_document=purchase.name,
+					charges=80,
+					do_not_save=True,
+				)
+				with self.assertRaisesRegex(frappe.ValidationError, "of all items is zero"):
+					lcv.insert()
+				lcv.distribute_charges_based_on = "Qty"
+				lcv.insert()
+				self.assertEqual([item.applicable_charges for item in lcv.items], [80])
+
+	def test_landed_cost_rejects_amounts_that_cancel_to_float_residue(self):
+		lcv = frappe.new_doc("Landed Cost Voucher")
+		lcv.company = "_Test Company"
+		lcv.distribute_charges_based_on = "Amount"
+		for amount in (100.10, 200.20, -300.30):
+			lcv.append("items", {"item_code": "_Test Item", "qty": 1, "amount": amount})
+		lcv.append("taxes", {"amount": 80})
+		lcv.total_taxes_and_charges = 80
+
+		self.assertNotEqual(sum(item.amount for item in lcv.items), 0)
+		with self.assertRaisesRegex(frappe.ValidationError, "of all items is zero"):
+			lcv.set_applicable_charges_on_item()
+
+	def test_stock_account_cannot_be_charge_account(self):
+		receipt = make_purchase_receipt(qty=10, rate=100)
+		stock_account = frappe.db.get_value(
+			"Account", {"company": receipt.company, "account_type": "Stock", "is_group": 0}, "name"
+		)
+
+		lcv = make_landed_cost_voucher(
+			receipt_document_type=receipt.doctype,
+			receipt_document=receipt.name,
+			charges=100,
+			expense_account=stock_account,
+			do_not_save=True,
+		)
+		self.assertRaises(frappe.ValidationError, lcv.insert)
+
+	def test_purchase_and_return_with_qty_based_charges_can_be_submitted(self):
+		purchase = make_purchase_receipt(qty=2, rate=100)
+		original = make_purchase_receipt(qty=1, rate=100)
+		purchase_return = make_purchase_receipt(qty=-1, rate=100, is_return=1, return_against=original.name)
+		lcv = make_landed_cost_voucher(
+			receipt_document_type=purchase.doctype,
+			receipt_document=purchase.name,
+			charges=80,
+			distribute_charges_based_on="Qty",
+			do_not_save=True,
+		)
+		lcv.append(
+			"purchase_receipts",
+			{"receipt_document_type": purchase_return.doctype, "receipt_document": purchase_return.name},
+		)
+		lcv.get_items_from_purchase_receipts()
+		lcv.insert()
+		lcv.submit()
+
+		self.assertEqual(sorted(item.applicable_charges for item in lcv.items), sorted([160, -80]))
+
+	def test_return_only_voucher_with_qty_based_charges_can_be_submitted(self):
+		original = make_purchase_receipt(qty=1, rate=100)
+		purchase_return = make_purchase_receipt(qty=-1, rate=100, is_return=1, return_against=original.name)
+		lcv = make_landed_cost_voucher(
+			receipt_document_type=purchase_return.doctype,
+			receipt_document=purchase_return.name,
+			charges=80,
+			distribute_charges_based_on="Qty",
+			do_not_save=True,
+		)
+		lcv.get_items_from_purchase_receipts()
+		lcv.insert()
+		lcv.submit()
+
+		self.assertEqual([item.applicable_charges for item in lcv.items], [80])
+
+	def test_rounding_difference_stays_off_return_rows(self):
+		purchase = make_purchase_receipt(qty=10000, rate=1, do_not_save=True)
+		for _i in range(2):
+			purchase.append("items", purchase.items[0].as_dict().copy().update({"name": None}))
+		purchase.insert()
+		purchase.submit()
+		original = make_purchase_receipt(qty=1, rate=1)
+		purchase_return = make_purchase_receipt(qty=-1, rate=1, is_return=1, return_against=original.name)
+		lcv = make_landed_cost_voucher(
+			receipt_document_type=purchase.doctype,
+			receipt_document=purchase.name,
+			charges=100,
+			distribute_charges_based_on="Qty",
+			do_not_save=True,
+		)
+		lcv.append(
+			"purchase_receipts",
+			{"receipt_document_type": purchase_return.doctype, "receipt_document": purchase_return.name},
+		)
+		lcv.get_items_from_purchase_receipts()
+		lcv.insert()
+		lcv.submit()
+
+		charges = sorted(item.applicable_charges for item in lcv.items)
+		self.assertEqual(charges, [0, 33.33, 33.33, 33.34])
+
+	def test_manual_distribution_refuses_negative_charges(self):
+		receipt = make_purchase_receipt(qty=10, rate=100, do_not_save=True)
+		receipt.append(
+			"items",
+			receipt.items[0]
+			.as_dict()
+			.copy()
+			.update({"name": None, "qty": 1, "received_qty": 1, "stock_qty": 1}),
+		)
+		receipt.insert()
+		receipt.submit()
+
+		lcv = make_landed_cost_voucher(
+			receipt_document_type=receipt.doctype,
+			receipt_document=receipt.name,
+			charges=100,
+			distribute_charges_based_on="Distribute Manually",
+			do_not_save=True,
+		)
+		lcv.get_items_from_purchase_receipts()
+		lcv.items[0].applicable_charges = 300
+		lcv.items[1].applicable_charges = -200
+		lcv.insert()
+		self.assertRaises(frappe.ValidationError, lcv.submit)
+
+	def make_receipt_with_rows(self, row_count):
+		receipt = make_purchase_receipt(qty=1, rate=100, do_not_save=True)
+		for _i in range(row_count - 1):
+			receipt.append("items", receipt.items[0].as_dict().copy().update({"name": None}))
+		receipt.insert()
+		receipt.submit()
+		return receipt
+
+	def test_small_charge_distribution_has_no_negative_share(self):
+		receipt = self.make_receipt_with_rows(7)
+		lcv = make_landed_cost_voucher(
+			receipt_document_type=receipt.doctype,
+			receipt_document=receipt.name,
+			charges=0.04,
+			distribute_charges_based_on="Qty",
+			do_not_save=True,
+		)
+		lcv.insert()
+		lcv.submit()
+
+		shares = [flt(row.applicable_charges) for row in lcv.items]
+		self.assertTrue(all(share >= 0 for share in shares))
+		self.assertEqual(flt(sum(shares), 2), 0.04)
+
+	def test_manual_rounding_difference_keeps_shares_non_negative(self):
+		receipt = self.make_receipt_with_rows(2)
+		lcv = make_landed_cost_voucher(
+			receipt_document_type=receipt.doctype,
+			receipt_document=receipt.name,
+			charges=100,
+			distribute_charges_based_on="Distribute Manually",
+			do_not_save=True,
+		)
+		lcv.get_items_from_purchase_receipts()
+		lcv.items[0].applicable_charges = 100.01
+		lcv.items[1].applicable_charges = 0
+		lcv.insert()
+		lcv.submit()
+
+		self.assertEqual([flt(row.applicable_charges) for row in lcv.items], [100.0, 0.0])
+
+	def test_get_items_needs_receipt_access(self):
+		from frappe.core.doctype.user_permission.test_user_permission import create_user
+		from frappe.permissions import add_user_permission
+
+		receipt = make_purchase_receipt(qty=2, rate=100)
+		lcv = frappe.new_doc("Landed Cost Voucher")
+		lcv.company = "_Test Company"
+		lcv.append("purchase_receipts", {"receipt_document_type": "Sales Invoice", "receipt_document": "X"})
+		self.assertRaises(frappe.ValidationError, lcv.get_items_from_purchase_receipts)
+
+		lcv.purchase_receipts[0].update(
+			{"receipt_document_type": "Purchase Receipt", "receipt_document": receipt.name}
+		)
+		users = {}
+		for company in ("_Test Company 1", "_Test Company"):
+			users[company] = create_user(
+				f"lcv-items-{frappe.scrub(company)}@example.com", "Stock Manager"
+			).name
+			if not frappe.db.exists("User Permission", {"user": users[company], "allow": "Company"}):
+				add_user_permission("Company", company, users[company])
+
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user(users["_Test Company 1"])
+		self.assertRaises(frappe.PermissionError, lcv.get_items_from_purchase_receipts)
+
+		frappe.set_user(users["_Test Company"])
+		lcv.get_items_from_purchase_receipts()
+		self.assertEqual([item.item_code for item in lcv.items], ["_Test Item"])
+
+	def test_stock_manager_gets_items_from_purchase_invoice(self):
+		from frappe.core.doctype.user_permission.test_user_permission import create_user
+		from frappe.permissions import add_user_permission
+
+		invoice = make_purchase_invoice(qty=2, rate=100, update_stock=1)
+		lcv = frappe.new_doc("Landed Cost Voucher")
+		lcv.company = "_Test Company"
+		lcv.append(
+			"purchase_receipts",
+			{"receipt_document_type": "Purchase Invoice", "receipt_document": invoice.name},
+		)
+
+		stock_manager = create_user("lcv-invoice-stock-manager@example.com", "Stock Manager", "Stock User")
+		other_company_user = create_user(
+			"lcv-invoice-other-company@example.com", "Stock Manager", "Stock User"
+		)
+		if not frappe.db.exists("User Permission", {"user": other_company_user.name, "allow": "Company"}):
+			add_user_permission("Company", "_Test Company 1", other_company_user.name)
+		stock_user = create_user("lcv-invoice-stock-user@example.com", "Stock User")
+
+		self.addCleanup(frappe.set_user, "Administrator")
+		for user in (other_company_user, stock_user):
+			frappe.set_user(user.name)
+			self.assertRaises(frappe.PermissionError, lcv.get_items_from_purchase_receipts)
+
+		frappe.set_user(stock_manager.name)
+		lcv.get_items_from_purchase_receipts()
+		self.assertEqual([(item.item_code, item.qty) for item in lcv.items], [("_Test Item", 2)])
+
 	def test_landed_cost_voucher(self):
 		frappe.db.set_single_value("Buying Settings", "allow_multiple_items", 1)
 
@@ -194,8 +495,10 @@ class TestLandedCostVoucher(FrappeTestCase):
 
 		epi = is_perpetual_inventory_enabled(company_a)
 		company_doc = frappe.get_doc("Company", company_a)
+		old_inventory_account = company_doc.default_inventory_account
 		company_doc.enable_perpetual_inventory = 1
 		company_doc.stock_received_but_not_billed = srbnb
+		company_doc.default_inventory_account = "Stock In Hand - _TC"
 		company_doc.save()
 
 		pr = make_purchase_receipt(
@@ -223,7 +526,11 @@ class TestLandedCostVoucher(FrappeTestCase):
 		distribute_landed_cost_on_items(lcv)
 		lcv.submit()
 
-		frappe.db.set_value("Company", company_a, "enable_perpetual_inventory", epi)
+		frappe.db.set_value(
+			"Company",
+			company_a,
+			{"enable_perpetual_inventory": epi, "default_inventory_account": old_inventory_account},
+		)
 		frappe.local.enable_perpetual_inventory = {}
 
 	def test_landed_cost_voucher_for_zero_purchase_rate(self):
@@ -496,6 +803,33 @@ class TestLandedCostVoucher(FrappeTestCase):
 		self.assertEqual(flt(lcv.items[0].applicable_charges, 2), 41.07)
 		self.assertEqual(flt(lcv.items[2].applicable_charges, 2), 41.08)
 
+	def test_landed_cost_remainder_never_turns_an_item_negative(self):
+		pr = make_purchase_receipt(
+			company="_Test Company with perpetual inventory",
+			warehouse="Stores - TCP1",
+			supplier_warehouse="Work In Progress - TCP1",
+			qty=1,
+			rate=100,
+			do_not_save=True,
+		)
+		pr.items[0].cost_center = "Main - TCP1"
+		for rate in (100, 100, 1):
+			pr.append(
+				"items",
+				{
+					"item_code": "_Test Item",
+					"warehouse": "Stores - TCP1",
+					"cost_center": "Main - TCP1",
+					"qty": 1,
+					"rate": rate,
+				},
+			)
+		pr.submit()
+
+		lcv = create_landed_cost_voucher("Purchase Receipt", pr.name, pr.company, 0.2)
+
+		self.assertEqual([flt(item.applicable_charges, 2) for item in lcv.items], [0.07, 0.07, 0.06, 0.0])
+
 	def test_multiple_landed_cost_voucher_against_pr(self):
 		pr = make_purchase_receipt(
 			company="_Test Company with perpetual inventory",
@@ -549,6 +883,46 @@ class TestLandedCostVoucher(FrappeTestCase):
 
 		self.assertEqual(pr.items[0].landed_cost_voucher_amount, 100)
 		self.assertEqual(pr.items[1].landed_cost_voucher_amount, 100)
+
+	def test_landed_cost_of_all_receipt_rows_read_in_one_query(self):
+		pr = make_purchase_receipt(
+			company="_Test Company with perpetual inventory",
+			warehouse="Stores - TCP1",
+			supplier_warehouse="Stores - TCP1",
+			do_not_save=True,
+		)
+		for qty in (5, 10):
+			pr.append(
+				"items",
+				{
+					"item_code": "_Test Item",
+					"warehouse": "Stores - TCP1",
+					"cost_center": "Main - TCP1",
+					"qty": qty,
+					"rate": 100,
+				},
+			)
+		pr.submit()
+
+		make_landed_cost_voucher(
+			company=pr.company,
+			receipt_document_type="Purchase Receipt",
+			receipt_document=pr.name,
+			charges=350,
+		)
+
+		pr.load_from_db()
+		for row in pr.items:
+			row.landed_cost_voucher_amount = 0
+
+		with patch.object(frappe.db, "sql", wraps=frappe.db.sql) as queries:
+			pr.set_landed_cost_voucher_amount()
+
+		landed_cost_queries = [
+			call for call in queries.call_args_list if "tabLanded Cost Item" in str(call.args[0])
+		]
+		self.assertEqual(len(landed_cost_queries), 1)
+		self.assertEqual([row.landed_cost_voucher_amount for row in pr.items], [50, 100, 200])
 
 	def test_multi_currency_lcv(self):
 		from erpnext.setup.doctype.currency_exchange.test_currency_exchange import (
@@ -1119,6 +1493,70 @@ class TestLandedCostVoucher(FrappeTestCase):
 				row.valuation_rate,
 				frappe.db.get_value("Serial and Batch Bundle", row.serial_and_batch_bundle, "avg_rate"),
 			)
+
+	def test_landed_cost_voucher_does_not_change_qty_across_stock_reco(self):
+		"""LCV cost updates must not change quantity after a batch stock reconciliation."""
+		from erpnext.stock.doctype.item.test_item import make_item
+		from erpnext.stock.doctype.stock_reconciliation.test_stock_reconciliation import (
+			create_stock_reconciliation,
+		)
+
+		company = "_Test Company with perpetual inventory"
+		warehouse = "Stores - TCP1"
+		item = make_item(
+			properties={"has_batch_no": 1, "create_new_batch": 1, "batch_number_series": "LCVRECO-.####"}
+		).name
+		first_batch = frappe.get_doc({"doctype": "Batch", "item": item}).insert().name
+		second_batch = frappe.get_doc({"doctype": "Batch", "item": item}).insert().name
+
+		# Inspect the immediate LCV result before a queued repost repairs it.
+		frappe.flags.dont_execute_stock_reposts = True
+		self.addCleanup(frappe.flags.pop, "dont_execute_stock_reposts", None)
+
+		receipt = make_purchase_receipt(
+			company=company,
+			warehouse=warehouse,
+			item_code=item,
+			qty=100,
+			rate=10,
+			use_serial_batch_fields=1,
+			batch_no=first_batch,
+			posting_date=add_days(today(), -30),
+		)
+		make_purchase_receipt(
+			company=company,
+			warehouse=warehouse,
+			item_code=item,
+			qty=60,
+			rate=10,
+			use_serial_batch_fields=1,
+			batch_no=second_batch,
+			posting_date=add_days(today(), -28),
+		)
+		create_stock_reconciliation(
+			company=company,
+			warehouse=warehouse,
+			item_code=item,
+			qty=55,
+			rate=10,
+			use_serial_batch_fields=1,
+			batch_no=second_batch,
+			posting_date=add_days(today(), -20),
+		)
+
+		def closing_balance():
+			return frappe.get_all(
+				"Stock Ledger Entry",
+				filters={"item_code": item, "warehouse": warehouse, "is_cancelled": 0},
+				fields=["qty_after_transaction"],
+				order_by="posting_datetime desc, creation desc",
+				limit=1,
+			)[0].qty_after_transaction
+
+		balance_before = closing_balance()
+		create_landed_cost_voucher("Purchase Receipt", receipt.name, company)
+
+		self.assertEqual(closing_balance(), balance_before)
 
 
 def make_landed_cost_voucher(**args):

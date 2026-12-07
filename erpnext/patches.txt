@@ -262,7 +262,6 @@ execute:frappe.rename_doc("Report", "TDS Payable Monthly", "Tax Withholding Deta
 erpnext.patches.v14_0.update_proprietorship_to_individual
 erpnext.patches.v15_0.rename_subcontracting_fields
 erpnext.patches.v15_0.unset_incorrect_additional_discount_percentage
-erpnext.patches.v16_0.create_company_custom_fields
 
 [post_model_sync]
 erpnext.patches.v15_0.create_asset_depreciation_schedules_from_assets
@@ -422,6 +421,7 @@ execute:frappe.db.set_single_value("Accounts Settings", "fetch_valuation_rate_fo
 erpnext.patches.v15_0.add_company_payment_gateway_account
 erpnext.patches.v15_0.update_uae_zero_rated_fetch
 erpnext.patches.v15_0.update_fieldname_in_accounting_dimension_filter
+erpnext.patches.v16_0.create_company_custom_fields
 erpnext.patches.v15_0.set_asset_status_if_not_already_set
 erpnext.patches.v15_0.toggle_legacy_controller_for_period_closing
 execute:frappe.db.set_single_value("Accounts Settings", "show_party_balance", 1)
@@ -433,3 +433,61 @@ erpnext.patches.v15_0.replace_http_with_https_in_sales_partner
 erpnext.patches.v16_0.add_portal_redirects
 erpnext.patches.v16_0.update_order_qty_and_requested_qty_based_on_mr_and_po
 erpnext.patches.v16_0.depends_on_inv_dimensions
+erpnext.patches.v16_0.clear_procedures_from_receivable_report
+erpnext.patches.v16_0.migrate_address_contact_custom_fields
+erpnext.patches.v15_0.set_main_item_code_in_material_request_plan_item
+erpnext.patches.v16_0.set_posting_datetime_for_sabb_and_drop_indexes
+execute:frappe.db.set_single_value("Accounts Settings", "pcv_job_timeout", 3600)
+erpnext.patches.v15_0.backfill_sla_link_filters_on_custom_field
+erpnext.patches.v15_0.backfill_sla_link_filters_on_docfield
+erpnext.patches.v16_0.crm_settings_handle_allowed_users_for_frappe_crm
+erpnext.patches.v16_0.backfill_pick_list_transferred_qty
+erpnext.patches.v16_0.access_control_for_project_users
+erpnext.patches.v16_0.rename_ar_ap_ageing_filter
+erpnext.patches.v15_0.fix_titles
+erpnext.patches.v16_0.backfill_repost_accounting_ledger_status
+erpnext.patches.v16_0.merge_seeded_item_group_root
+erpnext.patches.v16_0.remove_frappe_crm_custom_fields
+erpnext.patches.v16_0.append_fieldname_to_pos_search_fields
+erpnext.patches.v16_0.add_transaction_roles_to_sms_settings
+erpnext.patches.v16_0.recalculate_returned_delivery_note_billing_status
+erpnext.patches.v16_0.set_not_applicable_on_german_item_tax_templates
+erpnext.patches.v15_0.mirror_select_perms_to_custom_docperm_two_way
+erpnext.patches.v16_0.disable_add_total_row_in_trends_reports
+erpnext.patches.v16_0.mirror_release_perms_to_custom_docperm #2026-10-05
+erpnext.patches.v15_0.mirror_warehouse_stock_manager_perms
+erpnext.patches.v16_0.remove_all_role_from_payment_terms_template
+erpnext.patches.v16_0.restrict_customer_group_permissions
+execute:from erpnext.setup.install import grant_address_read_to_accounts_manager; grant_address_read_to_accounts_manager()
+erpnext.patches.v16_0.remove_invalid_fetch_from_italy_payment_schedule_swift_number
+erpnext.patches.v16_0.set_user_on_timesheets
+erpnext.patches.v16_0.scope_voice_call_settings_to_desk_users
+erpnext.patches.v16_0.restore_in_words_print_defaults
+execute:frappe.db.set_value("Dunning", {"docstatus": 0}, "status", "Draft", update_modified=False)
+execute:frappe.db.set_value("Dunning", {"docstatus": 2}, "status", "Cancelled", update_modified=False)
+execute:frappe.get_attr("erpnext.accounts.doctype.cheque_print_template.cheque_print_template.update_existing_cheque_print_formats")()
+execute:frappe.get_attr("erpnext.accounts.doctype.dunning.dunning.update_superseded_dunnings")()
+erpnext.patches.v16_0.set_outstanding_for_zero_portion_payment_terms
+erpnext.patches.v16_0.update_operation_status_for_upstream_process_loss
+erpnext.patches.v15_0.share_assigned_appointments_with_agents
+erpnext.patches.v15_0.set_lost_on_in_opportunity
+erpnext.patches.v15_0.set_value_adjustment_amount_on_asset
+erpnext.patches.v16_0.remove_invalid_fields_from_copy_fields_to_variants
+erpnext.patches.v16_0.disable_add_to_transit_on_standard_stock_entry_types
+erpnext.patches.v16_0.unhide_item_barcode_fields
+erpnext.patches.v16_0.set_default_mins_between_operations
+erpnext.patches.v16_0.rebuild_production_plan_requested_qty
+erpnext.patches.v16_0.round_open_job_card_required_qty
+erpnext.patches.v16_0.restrict_company_address_flag
+erpnext.patches.v15_0.mirror_hr_user_task_project_select
+erpnext.patches.v16_0.recalculate_bins_for_production_plan_items
+erpnext.patches.v16_0.packed_item_inv_dimen
+erpnext.patches.v16_0.set_stock_uom_on_plan_rows_without_conversion
+erpnext.patches.v16_0.recalculate_ordered_qty_of_material_requests_ordered_in_parts
+erpnext.patches.v16_0.recalculate_received_qty_of_material_requests_received_in_parts
+erpnext.patches.v16_0.update_serial_batch_entries #11-01-2026 10:00:00
+erpnext.patches.v16_0.drop_item_code_warehouse_posting_datetime_index_from_sabb
+erpnext.patches.v16_0.restrict_employee_project_perms_to_select
+erpnext.patches.v16_0.recalculate_transferred_qty_of_work_orders_with_mixed_transfers
+erpnext.patches.v16_0.encrypt_bank_plaid_access_token
+erpnext.patches.v16_0.drop_warehouse_serial_no_index_from_serial_and_batch_entry

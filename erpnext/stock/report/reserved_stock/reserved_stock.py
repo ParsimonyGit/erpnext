@@ -3,7 +3,11 @@
 
 import frappe
 from frappe import _
-from frappe.query_builder.functions import Date
+from frappe.utils import add_days, flt, getdate
+
+from erpnext.accounts.report.utils import validate_date_range
+
+AVAILABLE_QTY_INDEX = 7
 
 
 def execute(filters=None):
@@ -18,6 +22,7 @@ def execute(filters=None):
 
 
 def validate_filters(filters):
+	validate_date_range(filters)
 	if not filters:
 		frappe.throw(_("Please set filters"))
 
@@ -30,37 +35,12 @@ def validate_filters(filters):
 
 
 def get_data(filters):
-	sre = frappe.qb.DocType("Stock Reservation Entry")
-	query = (
-		frappe.qb.from_(sre)
-		.select(
-			sre.creation,
-			sre.warehouse,
-			sre.item_code,
-			sre.stock_uom,
-			sre.voucher_qty,
-			sre.reserved_qty,
-			sre.delivered_qty,
-			(sre.available_qty - sre.reserved_qty).as_("available_qty"),
-			sre.voucher_type,
-			sre.voucher_no,
-			sre.from_voucher_type,
-			sre.from_voucher_no,
-			sre.name.as_("stock_reservation_entry"),
-			sre.status,
-			sre.project,
-			sre.company,
-		)
-		.where(
-			(sre.docstatus == 1)
-			& (sre.company == filters.get("company"))
-			& (
-				(Date(sre.creation) >= filters.get("from_date"))
-				& (Date(sre.creation) <= filters.get("to_date"))
-			)
-		)
-	)
-
+	query_filters = [
+		["docstatus", "=", 1],
+		["company", "=", filters.get("company")],
+		["creation", ">=", getdate(filters.get("from_date"))],
+		["creation", "<", add_days(filters.get("to_date"), 1)],
+	]
 	for field in [
 		"item_code",
 		"warehouse",
@@ -73,14 +53,61 @@ def get_data(filters):
 		"project",
 	]:
 		if value := filters.get(field):
-			query = query.where(sre[field] == value)
+			query_filters.append([field, "=", value])
 
 	if value := filters.get("stock_reservation_entry"):
-		query = query.where(sre.name == value)
+		query_filters.append(["name", "=", value])
 
-	data = query.run(as_list=True)
+	data = frappe.get_list(
+		"Stock Reservation Entry",
+		fields=[
+			"creation",
+			"warehouse",
+			"item_code",
+			"stock_uom",
+			"voucher_qty",
+			"reserved_qty",
+			"delivered_qty",
+			"available_qty",
+			"voucher_type",
+			"voucher_no",
+			"from_voucher_type",
+			"from_voucher_no",
+			"name as stock_reservation_entry",
+			"status",
+			"project",
+			"company",
+		],
+		filters=query_filters,
+		limit_page_length=0,
+		as_list=True,
+	)
+	data = [list(row) for row in data]
+	set_available_qty(data)
 
 	return data
+
+
+def set_available_qty(data):
+	if not data:
+		return
+
+	bin = frappe.qb.DocType("Bin")
+	free_qty = {
+		(item_code, warehouse): flt(actual_qty) - flt(reserved_stock)
+		for item_code, warehouse, actual_qty, reserved_stock in (
+			frappe.qb.from_(bin)
+			.select(bin.item_code, bin.warehouse, bin.actual_qty, bin.reserved_stock)
+			.where(
+				(bin.item_code.isin({row[2] for row in data}))
+				& (bin.warehouse.isin({row[1] for row in data}))
+			)
+			.run()
+		)
+	}
+
+	for row in data:
+		row[AVAILABLE_QTY_INDEX] = free_qty.get((row[2], row[1]), 0.0)
 
 
 def get_columns():
@@ -143,7 +170,7 @@ def get_columns():
 		{
 			"fieldname": "voucher_type",
 			"label": _("Voucher Type"),
-			"fieldtype": "Data",
+			"fieldtype": "Select",
 			"width": 110,
 		},
 		{
@@ -156,7 +183,7 @@ def get_columns():
 		{
 			"fieldname": "from_voucher_type",
 			"label": _("From Voucher Type"),
-			"fieldtype": "Data",
+			"fieldtype": "Select",
 			"width": 110,
 		},
 		{

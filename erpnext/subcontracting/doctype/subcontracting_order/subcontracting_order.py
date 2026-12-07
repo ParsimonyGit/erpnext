@@ -1,9 +1,13 @@
 # Copyright (c) 2022, Frappe Technologies Pvt. Ltd. and contributors
 # For license information, please see license.txt
 
+from collections import defaultdict
+
 import frappe
 from frappe import _
+from frappe.model.document import Document
 from frappe.model.mapper import get_mapped_doc
+from frappe.query_builder.functions import Sum
 from frappe.utils import flt
 
 from erpnext.buying.utils import check_on_hold_or_closed_status
@@ -89,14 +93,20 @@ class SubcontractingOrder(SubcontractingController):
 
 	def before_validate(self):
 		super().before_validate()
+		self.set_subcontracting_conversion_factor()
 
 	def validate(self):
 		super().validate()
+		self.validate_uom_is_integer("stock_uom", "qty", "Subcontracting Order Item")
+		self.validate_item_stock_uom_is_integer("item_code", "qty", "Subcontracting Order Item")
 		self.validate_purchase_order_for_subcontracting()
-		self.validate_items()
 		self.validate_service_items()
+		self.validate_header_with_purchase_order()
+		self.validate_rows_with_purchase_order()
 		self.validate_supplied_items()
+		self.validate_additional_cost_accounts()
 		self.set_missing_values()
+		self.validate_with_previous_doc()
 		self.reset_default_field_value("set_warehouse", "items", "warehouse")
 
 	def on_submit(self):
@@ -105,7 +115,38 @@ class SubcontractingOrder(SubcontractingController):
 
 	def on_cancel(self):
 		self.update_status()
-		self.update_subcontracted_quantity_in_po(cancel=True)
+		self.update_subcontracted_quantity_in_po()
+
+	def validate_with_previous_doc(self):
+		super().validate_with_previous_doc(
+			{
+				"Purchase Order Item": {
+					"ref_dn_field": "purchase_order_item",
+					"compare_fields": [["project", "="]],
+					"is_child_table": True,
+				},
+			}
+		)
+
+	def get_purchase_order_items(self):
+		return {
+			d.name: d
+			for d in frappe.get_all(
+				"Purchase Order Item",
+				filters={"parent": self.purchase_order},
+				fields=["name", "item_code", "rate", "qty", "fg_item", "fg_item_qty"],
+			)
+		}
+
+	def set_subcontracting_conversion_factor(self):
+		conversion_factors = {
+			d.name: flt(d.qty) / flt(d.fg_item_qty)
+			for d in self.get_purchase_order_items().values()
+			if flt(d.fg_item_qty)
+		}
+		for item in self.items:
+			if item.purchase_order_item in conversion_factors:
+				item.subcontracting_conversion_factor = conversion_factors[item.purchase_order_item]
 
 	def validate_purchase_order_for_subcontracting(self):
 		if self.purchase_order:
@@ -120,6 +161,13 @@ class SubcontractingOrder(SubcontractingController):
 			if po.docstatus != 1:
 				msg = f"Please submit Purchase Order {po.name} before proceeding."
 				frappe.throw(_(msg))
+
+			if po.status in ("Closed", "On Hold"):
+				frappe.throw(
+					_(
+						"Cannot create a Subcontracting Order against Purchase Order {0} because it is {1}."
+					).format(po.name, _(po.status))
+				)
 
 			if po.per_received == 100:
 				msg = f"Cannot create more Subcontracting Orders against the Purchase Order {po.name}."
@@ -136,6 +184,15 @@ class SubcontractingOrder(SubcontractingController):
 			if service_item.purchase_order_item in purchase_order_items
 		]
 
+		service_purchase_order_items = {
+			service_item.purchase_order_item for service_item in self.service_items
+		}
+		for item in self.items:
+			if item.purchase_order_item not in service_purchase_order_items:
+				frappe.throw(
+					_("Row {0}: Finished Good {1} has no Service Item row.").format(item.idx, item.item_code)
+				)
+
 		for service_item in self.service_items:
 			if frappe.get_value("Item", service_item.item_code, "is_stock_item"):
 				frappe.throw(_("Service Item {0} must be a non-stock item.").format(service_item.item_code))
@@ -147,6 +204,41 @@ class SubcontractingOrder(SubcontractingController):
 			service_item.fg_item_qty = item.qty
 			service_item.amount = service_item.qty * service_item.rate
 
+	def validate_header_with_purchase_order(self):
+		po = frappe.db.get_value("Purchase Order", self.purchase_order, ["supplier", "company"], as_dict=True)
+		for fieldname in ("supplier", "company"):
+			if self.get(fieldname) != po.get(fieldname):
+				frappe.throw(
+					_("{0} must be the same as in Purchase Order {1}.").format(
+						_(self.meta.get_label(fieldname)), self.purchase_order
+					)
+				)
+
+	def validate_rows_with_purchase_order(self):
+		po_items = self.get_purchase_order_items()
+		for item in self.items:
+			po_item = po_items.get(item.purchase_order_item)
+			if not po_item or item.item_code != po_item.fg_item:
+				frappe.throw(
+					_("Row {0}: Item {1} is not the Finished Good of Purchase Order {2}.").format(
+						item.idx, item.item_code, self.purchase_order
+					)
+				)
+
+		for service_item in self.service_items:
+			po_item = po_items.get(service_item.purchase_order_item)
+			precision = service_item.precision("rate")
+			if (
+				not po_item
+				or service_item.item_code != po_item.item_code
+				or flt(service_item.rate, precision) != flt(po_item.rate, precision)
+			):
+				frappe.throw(
+					_("Row {0}: Service Item {1} and its rate must match Purchase Order {2}.").format(
+						service_item.idx, service_item.item_code, self.purchase_order
+					)
+				)
+
 	def validate_supplied_items(self):
 		if self.supplier_warehouse:
 			for item in self.supplied_items:
@@ -155,9 +247,13 @@ class SubcontractingOrder(SubcontractingController):
 					frappe.throw(_(msg))
 
 	def set_missing_values(self):
-		self.calculate_additional_costs()
 		self.calculate_service_costs()
 		self.calculate_supplied_items_qty_and_amount()
+		for item in self.items:
+			# additional costs split by Amount use the cost before them
+			item.amount = item.qty * (item.rm_cost_per_qty + item.service_cost_per_qty)
+
+		self.calculate_additional_costs()
 		self.calculate_items_qty_and_amount()
 
 	def calculate_service_costs(self):
@@ -167,7 +263,7 @@ class SubcontractingOrder(SubcontractingController):
 	def calculate_supplied_items_qty_and_amount(self):
 		for item in self.get("items"):
 			bom = frappe.get_doc("BOM", item.bom)
-			rm_cost = sum(flt(rm_item.amount) for rm_item in bom.items)
+			rm_cost = sum(flt(rm_item.base_rate) * flt(rm_item.qty) for rm_item in bom.items)
 			item.rm_cost_per_qty = flt(rm_cost / flt(bom.quantity), item.precision("rm_cost_per_qty"))
 
 	def calculate_items_qty_and_amount(self):
@@ -210,10 +306,10 @@ class SubcontractingOrder(SubcontractingController):
 			if si.fg_item:
 				item = frappe.get_doc("Item", si.fg_item)
 
-				qty, subcontracted_quantity, fg_item_qty = frappe.db.get_value(
+				qty, subcontracted_quantity, fg_item_qty, project = frappe.db.get_value(
 					"Purchase Order Item",
 					si.purchase_order_item,
-					["qty", "subcontracted_quantity", "fg_item_qty"],
+					["qty", "subcontracted_quantity", "fg_item_qty", "project"],
 				)
 				available_qty = flt(qty) - flt(subcontracted_quantity)
 
@@ -249,6 +345,7 @@ class SubcontractingOrder(SubcontractingController):
 						"purchase_order_item": si.purchase_order_item,
 						"material_request": si.material_request,
 						"material_request_item": si.material_request_item,
+						"project": project,
 					}
 				)
 			else:
@@ -277,16 +374,7 @@ class SubcontractingOrder(SubcontractingController):
 				elif self.per_received > 0 and self.per_received < 100:
 					status = "Partially Received"
 				else:
-					total_required_qty = total_supplied_qty = 0
-					for item in self.supplied_items:
-						total_required_qty += item.required_qty
-						total_supplied_qty += flt(item.supplied_qty)
-					if total_supplied_qty:
-						status = "Partial Material Transferred"
-						if total_supplied_qty >= total_required_qty:
-							status = "Material Transferred"
-					else:
-						status = "Open"
+					status = self.get_transfer_status()
 			elif self.docstatus == 2:
 				status = "Cancelled"
 
@@ -298,26 +386,73 @@ class SubcontractingOrder(SubcontractingController):
 			self.update_ordered_qty_for_subcontracting()
 			self.update_reserved_qty_for_subcontracting()
 
-	def update_subcontracted_quantity_in_po(self, cancel=False):
-		for service_item in self.service_items:
-			subcontracted_quantity = flt(
-				frappe.db.get_value(
-					"Purchase Order Item", service_item.purchase_order_item, "subcontracted_quantity"
-				)
-			)
+	def get_transfer_status(self):
+		"""Material Transferred only when each raw material is fully supplied, counted across rows."""
+		required_qty, supplied_qty = defaultdict(float), defaultdict(float)
+		for item in self.supplied_items:
+			required_qty[item.rm_item_code] += flt(item.required_qty)
+			supplied_qty[item.rm_item_code] += flt(item.total_supplied_qty)
 
-			subcontracted_quantity = (
-				(subcontracted_quantity + service_item.qty)
-				if not cancel
-				else (subcontracted_quantity - service_item.qty)
-			)
+		if not any(supplied_qty.values()):
+			return "Open"
 
-			frappe.db.set_value(
-				"Purchase Order Item",
+		precision = frappe.get_precision("Subcontracting Order Supplied Item", "total_supplied_qty")
+		for rm_item_code, qty in required_qty.items():
+			if flt(supplied_qty[rm_item_code], precision) < flt(qty, precision):
+				return "Partial Material Transferred"
+
+		return "Material Transferred"
+
+	def update_subcontracted_quantity_in_po(self):
+		po_items = [d.purchase_order_item for d in self.service_items if d.purchase_order_item]
+		if not po_items:
+			return
+
+		service_item = frappe.qb.DocType("Subcontracting Order Service Item")
+		order = frappe.qb.DocType("Subcontracting Order")
+		subcontracted = {
+			row.purchase_order_item: row
+			for row in frappe.qb.from_(service_item)
+			.join(order)
+			.on(order.name == service_item.parent)
+			.select(
 				service_item.purchase_order_item,
-				"subcontracted_quantity",
-				subcontracted_quantity,
+				Sum(service_item.qty).as_("qty"),
+				Sum(service_item.fg_item_qty).as_("fg_item_qty"),
 			)
+			.where((order.docstatus == 1) & service_item.purchase_order_item.isin(po_items))
+			.groupby(service_item.purchase_order_item)
+			.run(as_dict=True)
+		}
+
+		po_rows = {
+			row.name: row
+			for row in frappe.get_all(
+				"Purchase Order Item",
+				filters={"name": ["in", po_items]},
+				fields=["name", "qty", "fg_item_qty"],
+			)
+		}
+		precision = frappe.get_precision("Purchase Order Item", "fg_item_qty")
+		for po_item in po_items:
+			row = subcontracted.get(po_item) or frappe._dict()
+			qty = flt(row.qty)
+			if flt(row.fg_item_qty, precision) >= flt(po_rows[po_item].fg_item_qty, precision) > 0:
+				qty = po_rows[po_item].qty
+
+			frappe.db.set_value("Purchase Order Item", po_item, "subcontracted_quantity", qty)
+
+	def get_raw_material_qty_at_supplier(self) -> dict:
+		"""Qty of each raw material sent for this order and not yet consumed or returned."""
+		self.initialized_fields()
+		self.subcontract_orders = [self.name]
+		self.get_available_materials()
+
+		qty_at_supplier = defaultdict(float)
+		for (rm_item_code, _finished_good, _order), details in self.available_materials.items():
+			qty_at_supplier[rm_item_code] += flt(details.qty)
+
+		return qty_at_supplier
 
 
 @frappe.whitelist()
@@ -356,16 +491,36 @@ def get_mapped_subcontracting_receipt(source_name, target_doc=None):
 				"postprocess": update_item,
 				"condition": lambda doc: abs(doc.received_qty) < abs(doc.qty),
 			},
+			"Landed Cost Taxes and Charges": {
+				"doctype": "Landed Cost Taxes and Charges",
+				"field_map": {"name": "subcontracting_order_cost"},
+			},
 		},
 		target_doc,
 	)
+	target_doc.set_additional_costs()
 
 	return target_doc
 
 
-@frappe.whitelist()
-def update_subcontracting_order_status(sco, status=None):
+def set_subcontracting_order_status(sco: str | Document, status: str | None = None):
 	if isinstance(sco, str):
 		sco = frappe.get_doc("Subcontracting Order", sco)
 
 	sco.update_status(status)
+
+
+@frappe.whitelist()
+def update_subcontracting_order_status(sco: str | Document, status: str | None = None):
+	"""Whitelisted boundary for direct API/UI calls — enforces write permission, then delegates."""
+	if status and status != "Closed":
+		frappe.throw(_("Cannot set the status of a Subcontracting Order to {0}.").format(status))
+
+	if isinstance(sco, str):
+		sco = frappe.get_doc("Subcontracting Order", sco)
+
+	sco.check_permission("write")
+	if sco.docstatus != 1:
+		frappe.throw(_("Only a submitted Subcontracting Order can be closed or re-opened."))
+
+	set_subcontracting_order_status(sco, status)

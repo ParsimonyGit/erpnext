@@ -11,6 +11,8 @@ from frappe.utils import flt, getdate, nowdate
 
 from erpnext.buying.utils import validate_for_items
 from erpnext.controllers.buying_controller import BuyingController
+from erpnext.controllers.mapper import get_qty_already_mapped
+from erpnext.setup.doctype.terms_and_conditions.terms_and_conditions import clear_inapplicable_terms
 
 form_grid_templates = {"items": "templates/form_grid/item_grid.html"}
 
@@ -123,6 +125,7 @@ class SupplierQuotation(BuyingController):
 		validate_for_items(self)
 		self.validate_with_previous_doc()
 		self.validate_uom_is_integer("uom", "qty")
+		self.validate_uom_is_integer("stock_uom", "stock_qty")
 		self.validate_valid_till()
 
 	def on_submit(self):
@@ -141,6 +144,7 @@ class SupplierQuotation(BuyingController):
 		If permitted in settings and any item has 0 qty, the SQ has unit price items.
 		"""
 		if not frappe.db.get_single_value("Buying Settings", "allow_zero_qty_in_supplier_quotation"):
+			self.has_unit_price_items = 0
 			return
 
 		self.has_unit_price_items = any(
@@ -166,12 +170,11 @@ class SupplierQuotation(BuyingController):
 		if self.valid_till and getdate(self.valid_till) < getdate(self.transaction_date):
 			frappe.throw(_("Valid till Date cannot be before Transaction Date"))
 
-	def update_rfq_supplier_status(self, include_me):
-		rfq_list = set([])
-		for item in self.items:
-			if item.request_for_quotation:
-				rfq_list.add(item.request_for_quotation)
-		for rfq in rfq_list:
+	def get_request_for_quotations(self) -> set[str]:
+		return {item.request_for_quotation for item in self.items if item.request_for_quotation}
+
+	def update_rfq_supplier_status(self, include_me, previous_rfqs: set[str] | None = None):
+		for rfq in self.get_request_for_quotations() | (previous_rfqs or set()):
 			doc = frappe.get_doc("Request for Quotation", rfq)
 			doc_sup = frappe.get_all(
 				"Request for Quotation Supplier",
@@ -243,6 +246,8 @@ def make_purchase_order(source_name, target_doc=None, args=None):
 	if isinstance(args, str):
 		args = json.loads(args)
 
+	mapped_items = get_qty_already_mapped(target_doc, "supplier_quotation_item")
+
 	def set_missing_values(source, target):
 		target.run_method("set_missing_values")
 		target.run_method("get_schedule_dates")
@@ -277,11 +282,10 @@ def make_purchase_order(source_name, target_doc=None, args=None):
 					["sales_order", "sales_order"],
 				],
 				"postprocess": update_item,
-				"condition": select_item,
+				# no qty tracking between the two, so dedupe on the row reference alone
+				"condition": lambda d: d.name not in mapped_items and select_item(d),
 			},
-			"Purchase Taxes and Charges": {
-				"doctype": "Purchase Taxes and Charges",
-			},
+			"Purchase Taxes and Charges": {"doctype": "Purchase Taxes and Charges", "reset_value": True},
 		},
 		target_doc,
 		set_missing_values,
@@ -303,7 +307,7 @@ def make_purchase_invoice(source_name, target_doc=None):
 				},
 			},
 			"Supplier Quotation Item": {"doctype": "Purchase Invoice Item"},
-			"Purchase Taxes and Charges": {"doctype": "Purchase Taxes and Charges"},
+			"Purchase Taxes and Charges": {"doctype": "Purchase Taxes and Charges", "reset_value": True},
 		},
 		target_doc,
 	)
@@ -322,6 +326,7 @@ def make_quotation(source_name, target_doc=None):
 				"field_map": {
 					"name": "supplier_quotation",
 				},
+				"postprocess": lambda source, target, source_parent: clear_inapplicable_terms(target),
 			},
 			"Supplier Quotation Item": {
 				"doctype": "Quotation Item",

@@ -2,11 +2,16 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 	constructor(frm, item, callback) {
 		this.frm = frm;
 		this.item = item;
-		this.qty = item.qty;
 		this.callback = callback;
 		this.bundle = this.item?.is_rejected
 			? this.item.rejected_serial_and_batch_bundle
 			: this.item.serial_and_batch_bundle;
+
+		this.init();
+	}
+
+	init() {
+		this.based_on = frappe.boot.sysdefaults.pick_serial_and_batch_based_on || "FIFO";
 
 		this.make();
 		this.render_data();
@@ -39,10 +44,16 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 		let qty = this.item.stock_qty || this.item.transfer_qty || this.item.qty;
 
 		if (this.item?.is_rejected) {
-			qty = this.item.rejected_qty;
+			qty = flt(
+				this.item.rejected_qty * flt(this.item.conversion_factor || 1),
+				precision("stock_qty", this.item)
+			);
 		}
 
 		qty = Math.abs(qty);
+		this.qty = qty;
+		this.warehouse = this.get_warehouse();
+		this.keep_initial_rows = this.has_initial_rows();
 		if (qty > 0) {
 			this.dialog.set_value("qty", qty).then(() => {
 				if (this.item.serial_no && !this.item.serial_and_batch_bundle) {
@@ -379,7 +390,7 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 			{
 				fieldtype: "Select",
 				options: ["FIFO", "LIFO", "Expiry"],
-				default: "FIFO",
+				default: this.based_on,
 				fieldname: "based_on",
 				label: __("Fetch Based On"),
 				onchange: () => this.get_auto_data(),
@@ -456,9 +467,7 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 						if (
 							(["Purchase Receipt", "Purchase Invoice"].includes(this.frm.doc.doctype) &&
 								!this.frm.doc.is_return) ||
-							(this.frm.doc.doctype === "Stock Entry" &&
-								(this.frm.doc.purpose === "Material Receipt" ||
-									(this.frm.doc.purpose === "Manufacture" && this.item.is_finished_item)))
+							(this.frm.doc.doctype === "Stock Entry" && !this.item.s_warehouse)
 						) {
 							is_inward = true;
 						}
@@ -472,6 +481,8 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 								warehouse:
 									this.item.s_warehouse || this.item.t_warehouse || this.item.warehouse,
 								is_inward: is_inward,
+								posting_date: this.frm.doc.posting_date,
+								posting_time: this.frm.doc.posting_time,
 								include_expired_batches: include_expired_batches,
 							},
 						};
@@ -512,18 +523,18 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 	get_auto_data() {
 		let { qty, based_on } = this.dialog.get_values();
 
-		if (this.item.serial_and_batch_bundle || this.item.rejected_serial_and_batch_bundle) {
-			if (this.qty && qty === Math.abs(this.qty)) {
-				return;
-			}
-		}
-
-		if (this.item.serial_no || this.item.batch_no) {
+		// opening the dialog sets these fields; keep the rows it opens with until one of them changes
+		const is_unchanged =
+			qty === this.qty &&
+			(this.dialog.get_value("warehouse") || this.warehouse) === this.warehouse &&
+			(based_on || this.based_on) === this.based_on;
+		if (this.keep_initial_rows && is_unchanged) {
 			return;
 		}
+		this.keep_initial_rows = false;
 
 		if (!based_on) {
-			based_on = "FIFO";
+			based_on = this.based_on;
 		}
 
 		let warehouse = this.item.warehouse || this.item.s_warehouse;
@@ -656,6 +667,26 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 			frappe.throw(__("Rejected Warehouse and Accepted Warehouse cannot be same."));
 		}
 
+		let total_qty = entries.reduce((total, row) => total + (flt(row.qty) || 1.0), 0);
+
+		if (flt(total_qty, 6) !== flt(this.qty, 6)) {
+			const confirm_dialog = frappe.confirm(
+				__(
+					"<strong>Total qty</strong> of the rows (<strong>{0}</strong>) does not match the <strong>Item Qty</strong> (<strong>{1}</strong>). Qty of the item will be changed to <strong>{0}</strong>. Are you sure want to proceed?",
+					[format_number(total_qty), format_number(this.qty)]
+				),
+				() => this.create_bundle_entries(entries, warehouse)
+			);
+			confirm_dialog.indicator = "blue";
+			confirm_dialog.set_indicator();
+
+			return;
+		}
+
+		this.create_bundle_entries(entries, warehouse);
+	}
+
+	create_bundle_entries(entries, warehouse) {
 		frappe
 			.call({
 				method: "erpnext.stock.doctype.serial_and_batch_bundle.serial_and_batch_bundle.add_serial_batch_ledgers",
@@ -704,6 +735,15 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 		return this.item?.type_of_transaction === "Outward"
 			? this.item.warehouse || this.item.s_warehouse
 			: this.item.warehouse || this.item.t_warehouse;
+	}
+
+	has_initial_rows() {
+		return Boolean(
+			this.bundle ||
+				this.item.serial_no ||
+				this.item.batch_no ||
+				(this.frm.doc.is_return && this.frm.doc.return_against)
+		);
 	}
 
 	render_data() {

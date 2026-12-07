@@ -5,6 +5,7 @@ import json
 
 import frappe
 from frappe import _
+from frappe.query_builder.functions import Sum
 from frappe.utils import cstr, nowdate
 from frappe.utils.data import fmt_money
 from frappe.utils.jinja import render_template
@@ -24,179 +25,101 @@ def execute(filters=None):
 		filters.setdefault("fiscal_year", get_fiscal_year(nowdate())[0])
 		filters.setdefault("company", frappe.db.get_default("company"))
 
+	frappe.has_permission("Company", doc=filters.company, throw=True)
 	region = frappe.db.get_value("Company", filters={"name": filters.company}, fieldname=["country"])
 
 	if region != "United States":
 		return [], []
 
-	data = []
-	columns = get_columns(filters)
+	columns = get_columns()
 
-	if filters.customer_group:
-		data = get_customer_irs_data(filters)
-	else:
-		data = get_supplier_irs_data(filters)
+	payments = get_payments(filters).as_("payments")
+	s = frappe.qb.DocType("Supplier")
+	query = (
+		frappe.qb.from_(payments)
+		.inner_join(s)
+		.on(s.name == payments.supplier)
+		.select(
+			s.supplier_group.as_("supplier_group"),
+			payments.supplier.as_("supplier"),
+			s.tax_id.as_("tax_id"),
+			Sum(payments.amount).as_("payments"),
+		)
+		.where(s.irs_1099 == 1)
+		.groupby(payments.supplier, s.supplier_group, s.tax_id)
+		.orderby(payments.supplier, order=frappe.qb.desc)
+	)
+
+	if filters.supplier_group:
+		query = query.where(s.supplier_group == filters.supplier_group)
+
+	data = query.run(as_dict=True)
 
 	return columns, data
 
 
-def get_supplier_irs_data(filters):
-	base_supplier_group = filters.supplier_group or "All Supplier Groups"
-	supplier_groups = [base_supplier_group] + get_descendants_of(
-		"Supplier Group", base_supplier_group
-	)
-
-	return frappe.db.sql(
-		"""
-		SELECT
-			s.supplier_group as "supplier_group",
-			gl.party AS "supplier",
-			s.tax_id as "tax_id",
-			SUM(gl.debit_in_account_currency) AS "payments"
-		FROM
-			`tabGL Entry` gl
-				INNER JOIN `tabSupplier` s
-		WHERE
-			s.name = gl.party
-				AND s.supplier_group IN %(supplier_group)s
-				AND gl.fiscal_year = %(fiscal_year)s
-				AND gl.party_type = 'Supplier'
-				AND gl.company = %(company)s
-		GROUP BY
-			gl.party
-		ORDER BY
-			gl.party DESC
-	""",
-		{
-			"fiscal_year": filters.fiscal_year,
-			"supplier_group": tuple(supplier_groups),
-			"company": filters.company,
-		},
-		as_dict=True,
-	)
-
-
-def get_customer_irs_data(filters):
-	customer_groups = [filters.customer_group] + get_descendants_of(
-		"Customer Group", filters.customer_group
-	)
-
-	return frappe.db.sql(
-		"""
-		SELECT
-			c.customer_group as "customer_group",
-			gl.party AS "customer",
-			c.tax_id as "tax_id",
-			SUM(gl.debit_in_account_currency) AS "payments"
-		FROM
-			`tabGL Entry` gl
-				INNER JOIN `tabCustomer` c
-		WHERE
-			c.name = gl.party
-				AND c.customer_group IN %(customer_group)s
-				AND gl.fiscal_year = %(fiscal_year)s
-				AND gl.party_type = "Customer"
-				AND gl.company = %(company)s
-		GROUP BY
-			gl.party
-		ORDER BY
-			gl.party DESC
-	""",
-		{
-			"fiscal_year": filters.fiscal_year,
-			"customer_group": tuple(customer_groups),
-			"company": filters.company,
-		},
-		as_dict=True,
-	)
-
-
-def get_columns(filters):
-	columns = []
-
-	if filters.supplier_group:
-		columns = [
-			{
-				"fieldname": "supplier_group",
-				"label": _("Supplier Group"),
-				"fieldtype": "Link",
-				"options": "Supplier Group",
-				"width": 200,
-			},
-			{
-				"fieldname": "supplier",
-				"label": _("Supplier"),
-				"fieldtype": "Link",
-				"options": "Supplier",
-				"width": 200,
-			},
-		]
-	elif filters.customer_group:
-		columns = [
-			{
-				"fieldname": "customer_group",
-				"label": _("Customer Group"),
-				"fieldtype": "Link",
-				"options": "Customer Group",
-				"width": 200,
-			},
-			{
-				"fieldname": "customer",
-				"label": _("Customer"),
-				"fieldtype": "Link",
-				"options": "Customer",
-				"width": 200,
-			},
-		]
-
-	columns.extend(
-		[
-			{"fieldname": "tax_id", "label": _("Tax ID"), "fieldtype": "Data", "width": 200},
-			{"fieldname": "payments", "label": _("Total Payments"), "fieldtype": "Currency", "width": 200},
-		]
-	)
-
-	return columns
-
-
-@frappe.whitelist()
-def irs_1099_print(filters):
-	if not filters:
-		frappe._dict(
-			{
-				"company": frappe.db.get_default("Company"),
-				"fiscal_year": frappe.db.get_default("Fiscal Year"),
-			}
+def get_payments(filters):
+	"""Supplier payments from the ledger, plus those made directly on paid Purchase Invoices."""
+	gl = frappe.qb.DocType("GL Entry")
+	ledger_payments = (
+		frappe.qb.from_(gl)
+		.select(gl.party.as_("supplier"), (gl.debit - gl.credit).as_("amount"))
+		.where(
+			(gl.fiscal_year == filters.fiscal_year)
+			& (gl.party_type == "Supplier")
+			& (gl.company == filters.company)
+			& (gl.is_cancelled == 0)
+			& is_payment_voucher(gl)
 		)
-	else:
-		filters = frappe._dict(json.loads(filters))
-
-	fiscal_year_doc = get_fiscal_year(fiscal_year=filters.fiscal_year, as_dict=True)
-	fiscal_year = cstr(fiscal_year_doc.year_start_date.year)
-
-	company_address = get_payer_address_html(filters.company)
-	company_tin = frappe.db.get_value("Company", filters.company, "tax_id")
-
-	columns, data = execute(filters)
-	template = frappe.get_doc("Print Format", "IRS 1099 Form").html
-	output = PdfWriter()
-
-	for row in data:
-		row["fiscal_year"] = fiscal_year
-		row["company"] = filters.company
-		row["company_tin"] = company_tin
-		row["payer_street_address"] = company_address
-		row["recipient_street_address"], row["recipient_city_state"] = get_street_address_html(
-			"Supplier", row.supplier
-		)
-		row["payments"] = fmt_money(row["payments"], precision=0, currency="USD")
-		get_pdf(render_template(template, row), output=output if output else None)
-
-	frappe.local.response.filename = (
-		f"{filters.fiscal_year} {filters.company} IRS 1099 Forms{IRS_1099_FORMS_FILE_EXTENSION}"
 	)
-	frappe.local.response.filecontent = read_multi_pdf(output)
-	frappe.local.response.type = "download"
+
+	pi = frappe.qb.DocType("Purchase Invoice")
+	year_start, year_end = frappe.get_cached_value(
+		"Fiscal Year", filters.fiscal_year, ["year_start_date", "year_end_date"]
+	)
+	invoice_payments = (
+		frappe.qb.from_(pi)
+		.select(pi.supplier, pi.base_paid_amount)
+		.where(
+			(pi.docstatus == 1)
+			& (pi.is_paid == 1)
+			& (pi.company == filters.company)
+			& pi.posting_date.between(year_start, year_end)
+		)
+	)
+	return ledger_payments.union_all(invoice_payments)
+
+
+def is_payment_voucher(gl):
+	"""Payment Entries and Journal Entries through a bank or cash account, so invoices and debit notes are left out."""
+	account = frappe.qb.DocType("Journal Entry Account")
+	bank_or_cash_journals = (
+		frappe.qb.from_(account).select(account.parent).where(account.account_type.isin(["Bank", "Cash"]))
+	)
+	return (gl.voucher_type == "Payment Entry") | (
+		(gl.voucher_type == "Journal Entry") & gl.voucher_no.isin(bank_or_cash_journals)
+	)
+
+
+def get_columns():
+	return [
+		{
+			"fieldname": "supplier_group",
+			"label": _("Supplier Group"),
+			"fieldtype": "Link",
+			"options": "Supplier Group",
+			"width": 200,
+		},
+		{
+			"fieldname": "supplier",
+			"label": _("Supplier"),
+			"fieldtype": "Link",
+			"options": "Supplier",
+			"width": 200,
+		},
+		{"fieldname": "tax_id", "label": _("Tax ID"), "fieldtype": "Data", "width": 200},
+		{"fieldname": "payments", "label": _("Total Payments"), "fieldtype": "Currency", "width": 200},
+	]
 
 
 def get_payer_address_html(company):

@@ -3,6 +3,7 @@
 
 import json
 import time
+from unittest.mock import patch
 from uuid import uuid4
 
 import frappe
@@ -28,6 +29,7 @@ from erpnext.stock.doctype.stock_reconciliation.test_stock_reconciliation import
 )
 from erpnext.stock.stock_ledger import get_previous_sle
 from erpnext.stock.tests.test_utils import StockTestMixin
+from erpnext.stock.utils import get_stock_balance, get_stock_value_on
 
 
 class TestStockLedgerEntry(FrappeTestCase, StockTestMixin):
@@ -46,6 +48,41 @@ class TestStockLedgerEntry(FrappeTestCase, StockTestMixin):
 
 	def tearDown(self):
 		frappe.db.rollback()
+
+	def test_negative_stock_fallback_rate_ignores_later_entries(self):
+		item = make_item(properties={"allow_negative_stock": 1, "valuation_rate": 80}).name
+		warehouse = "_Test Warehouse - _TC"
+		make_stock_entry(
+			item_code=item, target=warehouse, qty=10, rate=300, posting_date=add_days(today(), -5)
+		)
+
+		issue = make_stock_entry(item_code=item, source=warehouse, qty=5, posting_date=add_days(today(), -10))
+
+		stock_value_difference = frappe.db.get_value(
+			"Stock Ledger Entry",
+			{"voucher_no": issue.name, "is_cancelled": 0},
+			"stock_value_difference",
+		)
+		self.assertEqual(stock_value_difference, -400)
+
+	@change_settings("Stock Settings", {"allow_negative_stock": 0})
+	def test_fifo_rate_survives_a_balance_below_qty_precision(self):
+		frappe.get_doc({"doctype": "UOM", "uom_name": "_Test Third"}).insert(ignore_if_duplicate=True)
+		item = make_item(
+			properties={"stock_uom": "Kg", "valuation_method": "FIFO"},
+			uoms=[{"uom": "_Test Third", "conversion_factor": 0.3333333}],
+		).name
+		for _ in range(4):
+			make_stock_entry(item_code=item, target="_Test Warehouse - _TC", qty=0.5, basic_rate=10.01)
+
+		dn = create_delivery_note(item_code=item, qty=6, rate=50, do_not_save=True)
+		dn.items[0].update({"uom": "_Test Third", "conversion_factor": 0.3333333})
+		dn.submit()
+
+		rate = frappe.db.get_value(
+			"Stock Ledger Entry", {"voucher_no": dn.name, "is_cancelled": 0}, "valuation_rate"
+		)
+		self.assertAlmostEqual(rate, 10.01, delta=0.01)
 
 	def test_item_cost_reposting(self):
 		company = "_Test Company"
@@ -305,6 +342,7 @@ class TestStockLedgerEntry(FrappeTestCase, StockTestMixin):
 
 		# Cleanup data
 		return_dn.cancel()
+		dn.reload()
 		dn.cancel()
 		lcv.cancel()
 		pr.cancel()
@@ -407,6 +445,7 @@ class TestStockLedgerEntry(FrappeTestCase, StockTestMixin):
 
 		# Cleanup data
 		return_dn.cancel()
+		dn.reload()
 		dn.cancel()
 		lcv.cancel()
 		pr.cancel()
@@ -1010,6 +1049,35 @@ class TestStockLedgerEntry(FrappeTestCase, StockTestMixin):
 		# same exact queue should be transferred
 		self.assertSLEs(repack, [{"incoming_rate": sum(rates) * 10}], sle_filters={"item_code": packed.name})
 
+	def test_repost_values_dependant_item_with_its_own_valuation_method(self):
+		rm = make_item(properties={"valuation_method": "FIFO"}).name
+		fg = make_item(properties={"valuation_method": "Moving Average"}).name
+		warehouse = "_Test Warehouse - _TC"
+
+		make_stock_entry(item_code=fg, target=warehouse, qty=10, rate=10, posting_date=add_days(today(), -3))
+		make_stock_entry(item_code=rm, target=warehouse, qty=10, rate=100, posting_date=add_days(today(), -3))
+		repack = make_stock_entry(
+			item_code=rm,
+			source=warehouse,
+			qty=1,
+			purpose="Repack",
+			posting_date=add_days(today(), -2),
+			do_not_save=True,
+		)
+		repack.append(
+			"items",
+			{"item_code": fg, "t_warehouse": warehouse, "qty": 1, "transfer_qty": 1, "is_finished_item": 1},
+		)
+		repack.save()
+		repack.submit()
+
+		issue = make_stock_entry(item_code=fg, source=warehouse, qty=10, posting_date=add_days(today(), -1))
+		self.assertSLEs(issue, [{"stock_value_difference": -181.82}])
+
+		make_stock_entry(item_code=rm, target=warehouse, qty=10, rate=50, posting_date=add_days(today(), -4))
+
+		self.assertSLEs(issue, [{"stock_value_difference": -136.36}])
+
 	def test_negative_fifo_valuation(self):
 		"""
 		When stock goes negative discard FIFO queue.
@@ -1141,6 +1209,57 @@ class TestStockLedgerEntry(FrappeTestCase, StockTestMixin):
 		backdated.cancel()
 		self.assertEqual([1], ordered_qty_after_transaction())
 
+	@patch.dict(frappe.flags, {"dont_execute_stock_reposts": True})
+	def test_same_time_entries_keep_bin_value_without_repost(self):
+		item = make_item(properties={"is_stock_item": 1, "valuation_method": "Moving Average"}).name
+		warehouse = "_Test Warehouse - _TC"
+		posting = {"posting_date": add_days(today(), -1), "posting_time": "10:00:00"}
+
+		vouchers = [
+			make_stock_entry(item_code=item, target=warehouse, qty=10, basic_rate=5, **posting).name,
+			make_stock_entry(item_code=item, source=warehouse, qty=4, **posting).name,
+			make_stock_entry(item_code=item, target=warehouse, qty=2, basic_rate=7, **posting).name,
+		]
+
+		bin = frappe.db.get_value(
+			"Bin", {"item_code": item, "warehouse": warehouse}, ["actual_qty", "stock_value"], as_dict=True
+		)
+		self.assertEqual((bin.actual_qty, bin.stock_value), (8, 44))
+		self.assertFalse(
+			frappe.get_all(
+				"Repost Item Valuation", or_filters={"item_code": item, "voucher_no": ["in", vouchers]}
+			)
+		)
+
+	def test_repost_does_not_revive_entry_cancelled_midway(self):
+		from erpnext.stock.stock_ledger import update_entries_after
+
+		item_code = make_item().name
+		warehouse = "_Test Warehouse - _TC"
+		make_stock_entry(item_code=item_code, target=warehouse, qty=10, rate=100)
+		second = make_stock_entry(item_code=item_code, target=warehouse, qty=5, rate=120)
+		sle_name = frappe.db.get_value("Stock Ledger Entry", {"voucher_no": second.name, "is_cancelled": 0})
+
+		process_sle = update_entries_after.process_sle
+
+		def cancel_while_reposting(obj, sle):
+			# the repost has already read this entry as active; the user cancels it now
+			if sle.name == sle_name:
+				frappe.db.set_value("Stock Ledger Entry", sle_name, "is_cancelled", 1)
+			return process_sle(obj, sle)
+
+		with patch.object(update_entries_after, "process_sle", cancel_while_reposting):
+			update_entries_after(
+				{
+					"item_code": item_code,
+					"warehouse": warehouse,
+					"posting_date": "1900-01-01",
+					"posting_time": "00:01",
+				}
+			)
+
+		self.assertEqual(frappe.db.get_value("Stock Ledger Entry", sle_name, "is_cancelled"), 1)
+
 	def test_timestamp_clash(self):
 		item = make_item().name
 		warehouse = "_Test Warehouse - _TC"
@@ -1257,6 +1376,246 @@ class TestStockLedgerEntry(FrappeTestCase, StockTestMixin):
 		self.assertEqual(sle[0].qty_after_transaction, 105)
 		self.assertEqual(sle[0].actual_qty, 100)
 
+	def test_update_qty_in_future_sle_shifts_same_timestamp_later_entry(self):
+		# update_qty_in_future_sle treats "future" as strictly after the current entry in the
+		# (posting_datetime, creation) order. An entry sharing the exact posting timestamp but created
+		# later must still have its running balance shifted; comparing posting_datetime alone would skip
+		# it. The current entry itself (same timestamp, same creation) must not be shifted.
+		from erpnext.stock.stock_ledger import update_qty_in_future_sle
+
+		item = make_item().name
+		warehouse = "_Test Warehouse - _TC"
+
+		receipt1 = make_purchase_receipt(
+			item_code=item,
+			warehouse=warehouse,
+			qty=10,
+			rate=10,
+			posting_date="2021-01-01",
+			posting_time="02:00:00",
+		)
+		time.sleep(1)
+		receipt2 = make_purchase_receipt(
+			item_code=item,
+			warehouse=warehouse,
+			qty=20,
+			rate=10,
+			posting_date="2021-01-01",
+			posting_time="02:00:00",  # identical timestamp, later creation
+		)
+
+		def sle(voucher):
+			return frappe.db.get_value(
+				"Stock Ledger Entry",
+				{"voucher_no": voucher.name, "is_cancelled": 0},
+				["name", "posting_date", "posting_time", "creation", "qty_after_transaction"],
+				as_dict=True,
+			)
+
+		sle1, sle2 = sle(receipt1), sle(receipt2)
+		self.assertEqual(sle1.qty_after_transaction, 10)
+		self.assertEqual(sle2.qty_after_transaction, 30)
+
+		# Simulate a +5 qty shift originating at receipt1's ledger position.
+		args = frappe._dict(
+			{
+				"item_code": item,
+				"warehouse": warehouse,
+				"voucher_type": "Purchase Receipt",
+				"voucher_no": receipt1.name,
+				"posting_date": sle1.posting_date,
+				"posting_time": sle1.posting_time,
+				"creation": sle1.creation,
+				"actual_qty": 5,
+			}
+		)
+		update_qty_in_future_sle(args, allow_negative_stock=True)
+
+		# receipt2 (same timestamp, later creation) is shifted; receipt1 (the current entry) is not.
+		self.assertEqual(frappe.db.get_value("Stock Ledger Entry", sle2.name, "qty_after_transaction"), 35)
+		self.assertEqual(frappe.db.get_value("Stock Ledger Entry", sle1.name, "qty_after_transaction"), 10)
+
+	def test_cancel_first_of_two_same_timestamp_entries(self):
+		# Two receipts of the same item+warehouse at the exact same posting timestamp: balances 10 -> 20.
+		# Cancelling the first must leave the second standing alone on a zero base (qty 10), not
+		# double-decremented. The same-timestamp sibling is corrected by the cancellation reprocessing,
+		# so update_qty_in_future_sle must not shift it again.
+		item = make_item().name
+		warehouse = "_Test Warehouse - _TC"
+
+		receipt1 = make_purchase_receipt(
+			item_code=item,
+			warehouse=warehouse,
+			qty=10,
+			rate=10,
+			posting_date="2026-06-01",
+			posting_time="10:00:00",
+		)
+		time.sleep(1)
+		receipt2 = make_purchase_receipt(
+			item_code=item,
+			warehouse=warehouse,
+			qty=10,
+			rate=10,
+			posting_date="2026-06-01",
+			posting_time="10:00:00",  # identical timestamp, later creation
+		)
+
+		def qty_after(voucher):
+			return frappe.db.get_value(
+				"Stock Ledger Entry",
+				{"voucher_no": voucher.name, "is_cancelled": 0},
+				"qty_after_transaction",
+			)
+
+		self.assertEqual(qty_after(receipt1), 10)
+		self.assertEqual(qty_after(receipt2), 20)
+
+		receipt1.cancel()
+
+		# receipt2 now sits on a zero base -> 10 (not 0 from a double shift, nor a negative-stock error).
+		self.assertEqual(qty_after(receipt2), 10)
+
+	def test_cancel_shifts_same_timestamp_delivery_notes(self):
+		item = make_item("Test Shifts Same Timestamp Multiple DNs").name
+		warehouse = "_Test Warehouse - _TC"
+		posting_date = today()
+		posting_time = "10:00:00"
+
+		make_stock_entry(
+			item_code=item,
+			to_warehouse=warehouse,
+			qty=100,
+			rate=10,
+			posting_date=posting_date,
+			posting_time="09:00:00",
+		)
+
+		dns = []
+		for i in range(5):
+			dns.append(
+				create_delivery_note(
+					item_code=item,
+					warehouse=warehouse,
+					qty=20,
+					rate=10 * i,
+					posting_date=posting_date,
+					posting_time=posting_time,
+				)
+			)
+			time.sleep(1)
+
+		dn = dns[2]
+		dn.cancel()
+
+		expected_qty_after_transaction_of_dns3 = 40
+		qty_after_transaction_of_dns3 = frappe.db.get_value(
+			"Stock Ledger Entry",
+			{"voucher_no": dns[3].name, "is_cancelled": 0},
+			"qty_after_transaction",
+		)
+
+		self.assertEqual(expected_qty_after_transaction_of_dns3, qty_after_transaction_of_dns3)
+
+	def test_cancel_updates_bin_stock_value_when_no_sle_shares_timestamp(self):
+		item = make_item("Test Cancel Bin Stock Value Lone Timestamp").name
+		warehouse = "_Test Warehouse - _TC"
+		posting_date = today()
+
+		make_stock_entry(
+			item_code=item,
+			to_warehouse=warehouse,
+			qty=100,
+			rate=10,
+			posting_date=posting_date,
+			posting_time="09:00:00",
+		)
+
+		dn = create_delivery_note(
+			item_code=item,
+			warehouse=warehouse,
+			qty=20,
+			rate=10,
+			posting_date=posting_date,
+			posting_time="10:00:00",
+		)
+
+		dn.cancel()
+
+		# Nothing else sits on the delivery note's posting datetime, so the cancellation leaves no
+		# live SLE to reprocess. The bin must still fall back to the receipt's stock value.
+		bin_qty, bin_stock_value = frappe.db.get_value(
+			"Bin", {"item_code": item, "warehouse": warehouse}, ["actual_qty", "stock_value"]
+		)
+
+		self.assertEqual(bin_qty, 100)
+		self.assertEqual(bin_stock_value, 1000)
+
+	def test_get_next_stock_reco_respects_creation_order(self):
+		# A stock reco sharing the exact posting timestamp of the current entry must only count as the
+		# "next" reco when it was created after that entry. A reco created before it actually precedes
+		# the entry and must not bound (truncate) the qty-shift range.
+		from erpnext.stock.stock_ledger import get_next_stock_reco
+
+		item = make_item().name
+		warehouse = "_Test Warehouse - _TC"
+
+		reco = create_stock_reconciliation(
+			item_code=item,
+			warehouse=warehouse,
+			qty=10,
+			rate=100,
+			posting_date="2021-01-01",
+			posting_time="02:00:00",
+		)
+		reco_sle = frappe.db.get_value(
+			"Stock Ledger Entry",
+			{"voucher_no": reco.name, "is_cancelled": 0},
+			["posting_date", "posting_time", "creation"],
+			as_dict=True,
+		)
+
+		base_kwargs = {
+			"item_code": item,
+			"warehouse": warehouse,
+			"voucher_no": "SOME-OTHER-VOUCHER",
+			"posting_date": reco_sle.posting_date,
+			"posting_time": reco_sle.posting_time,
+		}
+
+		# Current entry created AFTER the reco at the same timestamp -> reco precedes it -> not returned.
+		after = {**base_kwargs, "creation": add_to_date(reco_sle.creation, seconds=5)}
+		self.assertFalse(get_next_stock_reco(after))
+
+		# Current entry created BEFORE the reco at the same timestamp -> reco follows it -> returned.
+		before = {**base_kwargs, "creation": add_to_date(reco_sle.creation, seconds=-5)}
+		result = get_next_stock_reco(before)
+		self.assertTrue(result)
+		self.assertEqual(result[0].voucher_no, reco.name)
+
+	def test_get_next_stock_reco_uses_locking_read(self):
+		# A plain read uses the snapshot, which misses a reco committed meanwhile by another session.
+		from erpnext.stock.stock_ledger import get_next_stock_reco
+
+		item = make_item().name
+		warehouse = "_Test Warehouse - _TC"
+		reco = create_stock_reconciliation(
+			item_code=item, warehouse=warehouse, qty=10, rate=100, posting_date=add_days(today(), -1)
+		)
+
+		result = get_next_stock_reco(
+			{
+				"item_code": item,
+				"warehouse": warehouse,
+				"voucher_no": "SOME-OTHER-VOUCHER",
+				"posting_date": add_days(today(), -2),
+				"posting_time": "00:00:00",
+			}
+		)
+		self.assertEqual(result[0].voucher_no, reco.name)
+		if frappe.db.db_type == "mariadb":
+			self.assertIn("for update", frappe.db.last_query.lower())
+
 	@change_settings("System Settings", {"float_precision": 3, "currency_precision": 2})
 	def test_transfer_invariants(self):
 		"""Extact stock value should be transferred."""
@@ -1291,6 +1650,74 @@ class TestStockLedgerEntry(FrappeTestCase, StockTestMixin):
 			order_by="timestamp(posting_date, posting_time), creation",
 		)
 		self.assertEqual(abs(sles[0].stock_value_difference), sles[1].stock_value_difference)
+
+	@change_settings("System Settings", {"float_precision": 4, "currency_precision": 2})
+	def test_zero_quantity_clears_residual_stock_value(self):
+		warehouse = "_Test Warehouse - _TC"
+		settings = frappe.get_doc("System Settings")
+		for valuation_method in ("FIFO", "Moving Average"):
+			for receipt_qty in (100.004, 99.996):
+				with self.subTest(valuation_method=valuation_method, receipt_qty=receipt_qty):
+					settings.float_precision = 4
+					settings.save()
+					item = make_item(
+						properties={"valuation_method": valuation_method, "stock_uom": "Kg"}
+					).name
+					receipt = make_stock_entry(
+						item_code=item, target=warehouse, qty=receipt_qty, rate=1000, posting_time="10:00:00"
+					)
+					receipt_value = frappe.db.get_value(
+						"Stock Ledger Entry", {"voucher_no": receipt.name, "is_cancelled": 0}, "stock_value"
+					)
+					self.assertEqual(receipt_value, receipt_qty * 1000)
+
+					# Keep a fractional balance that rounds to zero at the new quantity precision.
+					settings.float_precision = 2
+					settings.save()
+					issue = make_stock_entry(
+						item_code=item, source=warehouse, qty=100, posting_time="11:00:00"
+					)
+					sle = frappe.db.get_value(
+						"Stock Ledger Entry",
+						{"voucher_no": issue.name, "is_cancelled": 0},
+						["qty_after_transaction", "stock_value", "stock_value_difference"],
+						as_dict=True,
+					)
+					self.assertEqual(sle.qty_after_transaction, 0)
+					self.assertEqual(sle.stock_value, 0)
+					self.assertEqual(sle.stock_value_difference, -receipt_value)
+					self.assertEqual(
+						get_stock_balance(item, warehouse, issue.posting_date, issue.posting_time), 0
+					)
+					self.assertEqual(get_stock_value_on(warehouses=warehouse, item_code=item), 0)
+
+	def test_valuation_rate_without_a_voucher_reads_the_ledger(self):
+		from erpnext.stock.stock_ledger import get_valuation_rate
+
+		item_code = make_item(properties={"is_stock_item": 1, "valuation_rate": 999}).name
+		warehouse = "_Test Warehouse - _TC"
+		make_stock_entry(item_code=item_code, target=warehouse, qty=10, rate=100)
+
+		self.assertEqual(get_valuation_rate(item_code, warehouse, None, None), 100)
+		self.assertEqual(get_valuation_rate(item_code, warehouse, "Stock Entry", None), 100)
+
+	@change_settings("System Settings", {"float_precision": 6, "currency_precision": 2})
+	def test_queue_rate_for_small_leftover(self):
+		"""A small leftover keeps its queue rate, not the rounding remainder of the stock value."""
+		warehouse = "_Test Warehouse - _TC"
+		for valuation_method in ("FIFO", "LIFO"):
+			with self.subTest(valuation_method=valuation_method):
+				item = make_item(properties={"valuation_method": valuation_method, "stock_uom": "Kg"}).name
+				make_stock_entry(item_code=item, target=warehouse, qty=532.804521, rate=2)
+				issue = make_stock_entry(item_code=item, source=warehouse, qty=532.804518)
+
+				valuation_rate = frappe.db.get_value(
+					"Stock Ledger Entry", {"voucher_no": issue.name, "is_cancelled": 0}, "valuation_rate"
+				)
+				self.assertEqual(valuation_rate, 2)
+
+				receipt = make_stock_entry(item_code=item, target=warehouse, qty=40)
+				self.assertEqual(receipt.items[0].basic_rate, 2)
 
 	@change_settings("System Settings", {"float_precision": 4})
 	def test_negative_qty_with_precision(self):
@@ -1378,6 +1805,456 @@ class TestStockLedgerEntry(FrappeTestCase, StockTestMixin):
 		make_stock_entry(
 			item_code=item_code, source=warehouse, qty=470.84, rate=100, posting_date=add_days(today(), -1)
 		)
+
+	def test_repost_with_diverged_posting_datetime(self):
+		"""Reposting must use the stored posting_datetime, not one rebuilt from posting_date and posting_time."""
+		from erpnext.stock.stock_ledger import get_sle_against_current_voucher
+
+		raw = make_item().name
+		fg = make_item().name
+		warehouse = "_Test Warehouse - _TC"
+		clash_time = "09:04:25.784069"
+
+		make_stock_entry(
+			item_code=fg,
+			to_warehouse=warehouse,
+			qty=123,
+			rate=2,
+			posting_date="2026-08-20",
+			posting_time="10:00:00",
+		)
+		make_stock_entry(
+			item_code=fg,
+			to_warehouse=warehouse,
+			qty=500,
+			rate=2,
+			posting_date="2026-08-22",
+			posting_time="10:00:00",
+		)
+		make_stock_entry(
+			item_code=raw,
+			to_warehouse=warehouse,
+			qty=500,
+			rate=2,
+			posting_date="2026-08-21",
+			posting_time="10:00:00",
+		)
+
+		# issue posted first, then a repack producing the same item at the same posting time
+		make_stock_entry(
+			item_code=fg,
+			from_warehouse=warehouse,
+			qty=500,
+			posting_date="2026-08-24",
+			posting_time=clash_time,
+		)
+
+		repack = make_stock_entry(
+			item_code=raw, source=warehouse, qty=500, rate=2, purpose="Repack", do_not_save=True
+		)
+		repack.set_posting_time = 1
+		repack.posting_date = "2026-08-24"
+		repack.posting_time = clash_time
+		repack.append(
+			"items", {"item_code": fg, "t_warehouse": warehouse, "qty": 500, "conversion_factor": 1}
+		)
+		repack.save()
+		repack.submit()
+
+		make_stock_entry(
+			item_code=fg, from_warehouse=warehouse, qty=8, posting_date="2026-08-25", posting_time="10:00:00"
+		)
+
+		# mimic a repair that backdates the stored value and leaves posting_time untouched
+		incoming = frappe.db.get_value(
+			"Stock Ledger Entry",
+			{"voucher_no": repack.name, "item_code": fg, "actual_qty": (">", 0)},
+			["name", "posting_date", "posting_time", "creation"],
+			as_dict=True,
+		)
+		frappe.db.set_value(
+			"Stock Ledger Entry",
+			incoming.name,
+			"posting_datetime",
+			"2026-08-24 09:04:25.784068",
+			update_modified=False,
+		)
+
+		# the row must stay reachable through its own voucher
+		found = get_sle_against_current_voucher(
+			frappe._dict(
+				{
+					"item_code": fg,
+					"warehouse": warehouse,
+					"posting_date": incoming.posting_date,
+					"posting_time": incoming.posting_time,
+					"creation": incoming.creation,
+					"name": incoming.name,
+				}
+			)
+		)
+		self.assertEqual([d.name for d in found], [incoming.name])
+
+		riv = frappe.get_doc(
+			{
+				"doctype": "Repost Item Valuation",
+				"based_on": "Item and Warehouse",
+				"item_code": raw,
+				"warehouse": warehouse,
+				"posting_date": "2026-08-21",
+				"posting_time": "00:00:00",
+				"company": "_Test Company",
+				"allow_negative_stock": 1,
+			}
+		).insert()
+		riv.submit()
+
+		# the backdated row is replayed instead of contributing a stale balance
+		sle = frappe.qb.DocType("Stock Ledger Entry")
+		balances = (
+			frappe.qb.from_(sle)
+			.select(sle.qty_after_transaction)
+			.where((sle.item_code == fg) & (sle.warehouse == warehouse) & (sle.is_cancelled == 0))
+			.orderby(sle.posting_datetime)
+			.orderby(sle.creation)
+		).run(pluck=True)
+
+		self.assertEqual([flt(b) for b in balances], [123.0, 623.0, 1123.0, 623.0, 615.0])
+		self.assertEqual(
+			flt(frappe.db.get_value("Bin", {"item_code": fg, "warehouse": warehouse}, "actual_qty")), 615.0
+		)
+
+	def test_previous_sle_includes_backdated_entry_created_later(self):
+		"""A backdated SLE created after a later-posted one (concurrent submits) must still be its previous SLE."""
+		from erpnext.stock.stock_ledger import get_previous_sle_of_current_voucher
+
+		item = make_item().name
+		warehouse = "_Test Warehouse - _TC"
+
+		make_stock_entry(
+			item_code=item,
+			to_warehouse=warehouse,
+			qty=100,
+			rate=10,
+			posting_date="2026-01-06",
+			posting_time="10:00:00",
+		)
+		issue = make_stock_entry(
+			item_code=item,
+			from_warehouse=warehouse,
+			qty=5,
+			posting_date="2026-01-06",
+			posting_time="10:17:20",
+		)
+		# posted before the issue but created after it, as when both are submitted at the same moment
+		receipt = make_stock_entry(
+			item_code=item,
+			to_warehouse=warehouse,
+			qty=10,
+			rate=10,
+			posting_date="2026-01-06",
+			posting_time="10:17:09",
+		)
+
+		issue_sle = frappe.db.get_value(
+			"Stock Ledger Entry",
+			{"voucher_no": issue.name, "is_cancelled": 0},
+			[
+				"name",
+				"item_code",
+				"warehouse",
+				"posting_date",
+				"posting_time",
+				"posting_datetime",
+				"creation",
+			],
+			as_dict=True,
+		)
+		receipt_sle = frappe.db.get_value(
+			"Stock Ledger Entry", {"voucher_no": receipt.name, "is_cancelled": 0}
+		)
+		self.assertGreater(
+			frappe.db.get_value("Stock Ledger Entry", receipt_sle, "creation"), issue_sle.creation
+		)
+
+		previous_sle = get_previous_sle_of_current_voucher(
+			frappe._dict(
+				{
+					"item_code": item,
+					"warehouse": warehouse,
+					"posting_date": issue_sle.posting_date,
+					"posting_time": issue_sle.posting_time,
+					"posting_datetime": issue_sle.posting_datetime,
+					"creation": issue_sle.creation,
+					"sle_id": issue_sle.name,
+				}
+			)
+		)
+		self.assertEqual(previous_sle.name, receipt_sle)
+		self.assertEqual(previous_sle.qty_after_transaction, 110)
+
+	def test_repost_decision_ignores_stale_future_sle_result(self):
+		"""A concurrent later-posted SLE committed after this voucher's snapshot must still trigger a repost."""
+		from erpnext.controllers.stock_controller import future_sle_exists
+
+		item = make_item().name
+		warehouse = "_Test Warehouse - _TC"
+
+		make_stock_entry(
+			item_code=item,
+			to_warehouse=warehouse,
+			qty=100,
+			rate=10,
+			posting_date="2026-01-06",
+			posting_time="10:00:00",
+		)
+		make_stock_entry(
+			item_code=item,
+			from_warehouse=warehouse,
+			qty=5,
+			posting_date="2026-01-06",
+			posting_time="10:17:20",
+		)
+		receipt = make_stock_entry(
+			item_code=item,
+			to_warehouse=warehouse,
+			qty=10,
+			rate=10,
+			posting_date="2026-01-06",
+			posting_time="10:17:09",
+		)
+
+		def repost_entries():
+			return frappe.get_all(
+				"Repost Item Valuation",
+				filters={"docstatus": 1},
+				or_filters={"voucher_no": receipt.name, "item_code": item},
+				pluck="name",
+			)
+
+		existing = set(repost_entries())
+
+		# the snapshot read taken before the later entry committed left "no future SLE" in the cache
+		frappe.local.future_sle = {(receipt.doctype, receipt.name): frappe._dict({})}
+		receipt.repost_future_sle_and_gle()
+
+		self.assertTrue(set(repost_entries()) - existing)
+
+		args = frappe._dict(
+			{
+				"voucher_type": receipt.doctype,
+				"voucher_no": receipt.name,
+				"posting_date": receipt.posting_date,
+				"posting_time": receipt.posting_time,
+			}
+		)
+		self.assertTrue(future_sle_exists(args, for_update=True))
+		if frappe.db.db_type == "mariadb":
+			self.assertIn("for update", frappe.db.last_query.lower())
+
+	def test_rate_with_no_earlier_stock_ignores_later_entries(self):
+		from erpnext.stock.doctype.delivery_note.test_delivery_note import create_delivery_note
+
+		item = make_item(properties={"valuation_method": "Moving Average", "valuation_rate": 50}).name
+		company = "_Test Company with perpetual inventory"
+		warehouse = "Stores - TCP1"
+		make_stock_entry(
+			item_code=item,
+			target=warehouse,
+			qty=5,
+			rate=300,
+			company=company,
+			posting_date=add_days(today(), -1),
+		)
+
+		dn_return = create_delivery_note(
+			item_code=item,
+			qty=-3,
+			rate=500,
+			company=company,
+			warehouse=warehouse,
+			is_return=1,
+			cost_center="Main - TCP1",
+			expense_account="Cost of Goods Sold - TCP1",
+			posting_date=add_days(today(), -3),
+		)
+		self.assertSLEs(dn_return, [{"stock_value_difference": 150}])
+
+		make_stock_entry(item_code=item, target=warehouse, qty=5, rate=1000, company=company)
+		frappe.get_doc(
+			{
+				"doctype": "Repost Item Valuation",
+				"based_on": "Item and Warehouse",
+				"item_code": item,
+				"warehouse": warehouse,
+				"company": company,
+				"posting_date": add_days(today(), -7),
+				"posting_time": "00:00:00",
+			}
+		).submit()
+
+		self.assertSLEs(dn_return, [{"stock_value_difference": 150}])
+
+	def test_undated_rate_lookup_reads_the_latest_entry(self):
+		from erpnext.stock.utils import _get_incoming_rate
+
+		item = make_item(properties={"valuation_method": "FIFO", "valuation_rate": 50}).name
+		company = "_Test Company with perpetual inventory"
+		make_stock_entry(item_code=item, target="Stores - TCP1", qty=5, rate=300, company=company)
+
+		rate = _get_incoming_rate(
+			{"item_code": item, "warehouse": "Stores - TCP1", "qty": 1, "company": company}
+		)
+
+		self.assertEqual(rate, 300)
+
+	@change_settings("Stock Settings", {"allow_negative_stock": 0})
+	def test_bin_after_a_failed_submit_reuses_its_name(self):
+		company = "_Test Company with perpetual inventory"
+		warehouse = "Stores - TCP1"
+		item_a = make_item(properties={"valuation_method": "FIFO"}).name
+		item_b = make_item(properties={"valuation_method": "FIFO"}).name
+
+		make_stock_entry(
+			item_code=item_a,
+			target=warehouse,
+			qty=5,
+			rate=10,
+			company=company,
+			posting_date=add_days(today(), -5),
+		)
+		make_stock_entry(
+			item_code=item_a, source=warehouse, qty=5, company=company, posting_date=add_days(today(), -1)
+		)
+		make_stock_entry(
+			item_code=item_b,
+			target=warehouse,
+			qty=2,
+			rate=10,
+			company=company,
+			posting_date=add_days(today(), -1),
+		)
+
+		frappe.db.savepoint("failed_submit")
+		failed = make_stock_entry(
+			item_code=item_a,
+			source=warehouse,
+			qty=2,
+			company=company,
+			posting_date=add_days(today(), -3),
+			do_not_submit=True,
+		)
+		self.assertRaises(frappe.ValidationError, failed.submit)
+		frappe.db.rollback(save_point="failed_submit")
+
+		with patch.dict(frappe.flags, {"dont_execute_stock_reposts": True}):
+			receipt = make_stock_entry(
+				item_code=item_b,
+				target=warehouse,
+				qty=3,
+				rate=20,
+				company=company,
+				posting_date=add_days(today(), -2),
+			)
+
+		self.assertEqual(receipt.name, failed.name)
+		self.assertEqual(
+			frappe.db.get_value("Bin", {"item_code": item_b, "warehouse": warehouse}, "actual_qty"), 5
+		)
+
+	@patch.dict(frappe.flags, {"dont_execute_stock_reposts": True})
+	def test_transfer_after_cancel_with_pending_repost(self):
+		item, transfer = make_transfer_with_later_receipts("Moving Average")
+		transfer.cancel()
+
+		new_transfer = make_stock_entry(
+			item_code=item, source="Stores - TCP1", target="Work In Progress - TCP1", qty=100
+		)
+
+		self.assertSLEs(
+			new_transfer,
+			[
+				{"warehouse": "Stores - TCP1", "stock_value": 50, "stock_value_difference": -1000},
+				{"warehouse": "Work In Progress - TCP1", "stock_value": 1100, "stock_value_difference": 1000},
+			],
+		)
+		self.assertFalse(frappe.get_all("GL Entry", {"voucher_no": new_transfer.name, "is_cancelled": 0}))
+
+	@patch.dict(frappe.flags, {"dont_execute_stock_reposts": True})
+	def test_fifo_transfer_after_cancel_with_pending_repost(self):
+		item, transfer = make_transfer_with_later_receipts("FIFO")
+		transfer.cancel()
+
+		new_transfer = make_stock_entry(
+			item_code=item, source="Stores - TCP1", target="Work In Progress - TCP1", qty=100
+		)
+
+		self.assertSLEs(
+			new_transfer,
+			[
+				{"stock_value_difference": -1000, "valuation_rate": 10, "stock_queue": [[5, 10]]},
+				{"stock_value_difference": 1000, "valuation_rate": 10, "stock_queue": [[110, 10]]},
+			],
+		)
+
+	@patch.dict(frappe.flags, {"dont_execute_stock_reposts": True})
+	def test_issue_after_backdated_receipt_with_pending_repost(self):
+		item = make_item(properties={"valuation_method": "Moving Average"}).name
+		posting_date = add_days(today(), -1)
+		for posting_time, qty, rate in (("06:00:00", 10, 10), ("08:00:00", 10, 10), ("07:00:00", 20, 25)):
+			make_stock_entry(
+				item_code=item,
+				target="Stores - TCP1",
+				qty=qty,
+				rate=rate,
+				posting_date=posting_date,
+				posting_time=posting_time,
+			)
+
+		issue = make_stock_entry(item_code=item, source="Stores - TCP1", qty=40)
+
+		self.assertSLEs(
+			issue, [{"qty_after_transaction": 0, "stock_value": 0, "stock_value_difference": -700}]
+		)
+
+
+def make_transfer_with_later_receipts(valuation_method):
+	item = make_item(properties={"valuation_method": valuation_method}).name
+	posting_date = add_days(today(), -1)
+	make_stock_entry(
+		item_code=item,
+		target="Stores - TCP1",
+		qty=100,
+		rate=10,
+		posting_date=posting_date,
+		posting_time="06:00:00",
+	)
+	transfer = make_stock_entry(
+		item_code=item,
+		source="Stores - TCP1",
+		target="Work In Progress - TCP1",
+		qty=100,
+		posting_date=posting_date,
+		posting_time="07:00:00",
+	)
+	make_stock_entry(
+		item_code=item,
+		target="Stores - TCP1",
+		qty=5,
+		rate=10,
+		posting_date=posting_date,
+		posting_time="08:00:00",
+	)
+	make_stock_entry(
+		item_code=item,
+		target="Work In Progress - TCP1",
+		qty=10,
+		rate=10,
+		posting_date=posting_date,
+		posting_time="09:00:00",
+	)
+
+	return item, transfer
 
 
 def create_repack_entry(**args):

@@ -21,7 +21,7 @@ function get_filters() {
 	function get_dimensions() {
 		let result = [];
 		frappe.call({
-			method: "erpnext.accounts.doctype.accounting_dimension.accounting_dimension.get_dimensions",
+			method: "erpnext.accounts.doctype.accounting_dimension.accounting_dimension.get_dimensions_for_user",
 			args: {
 				with_cost_center_and_project: true,
 			},
@@ -98,7 +98,7 @@ function get_filters() {
 				let budget_against = frappe.query_report.get_filter_value("budget_against");
 				if (!budget_against) return;
 
-				return frappe.db.get_link_options(budget_against, txt);
+				return erpnext.utils.get_link_options(budget_against, txt);
 			},
 		},
 		{

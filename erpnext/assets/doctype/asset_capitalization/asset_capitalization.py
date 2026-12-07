@@ -7,14 +7,15 @@ import frappe
 
 # import erpnext
 from frappe import _
-from frappe.utils import cint, flt, get_link_to_form
+from frappe.utils import cint, cstr, flt, get_link_to_form, getdate
 
 import erpnext
-from erpnext.assets.doctype.asset.asset import get_asset_value_after_depreciation
+from erpnext.assets.doctype.asset.asset import _get_asset_value_after_depreciation
 from erpnext.assets.doctype.asset.depreciation import (
+	calculate_value_after_depreciation_on_disposal_date,
 	depreciate_asset,
 	get_gl_entries_on_asset_disposal,
-	get_value_after_depreciation_on_disposal_date,
+	get_last_depreciation_date,
 	reset_depreciation_schedule,
 	reverse_depreciation_entry_made_after_disposal,
 )
@@ -31,7 +32,7 @@ from erpnext.stock.get_item_details import (
 	get_item_warehouse,
 )
 from erpnext.stock.stock_ledger import get_previous_sle
-from erpnext.stock.utils import get_incoming_rate
+from erpnext.stock.utils import _get_incoming_rate
 
 force_fields = [
 	"target_item_name",
@@ -106,6 +107,8 @@ class AssetCapitalization(StockController):
 		self.validate_target_asset()
 		self.validate_consumed_stock_item()
 		self.validate_consumed_asset_item()
+		self.validate_duplicate_consumed_assets()
+		self.validate_consumed_asset_disposal_date()
 		self.validate_service_item()
 		self.set_warehouse_details()
 		self.set_asset_values()
@@ -123,9 +126,23 @@ class AssetCapitalization(StockController):
 	def on_submit(self):
 		self.make_bundle_using_old_serial_batch_fields()
 		self.update_stock_ledger()
+		self.dispose_consumed_assets()
 		self.make_gl_entries()
 		self.repost_future_sle_and_gle()
 		self.update_target_asset()
+
+	def before_cancel(self):
+		self.cancel_target_asset()
+
+	def cancel_target_asset(self):
+		"""A submitted target asset carries the capitalised value, so it is cancelled together with this."""
+		if not self.target_asset or frappe.db.get_value("Asset", self.target_asset, "docstatus") != 1:
+			return
+
+		target_asset = frappe.get_doc("Asset", self.target_asset)
+
+		target_asset.flags.cancelled_by_asset_capitalization = self.name
+		target_asset.cancel()
 
 	def on_cancel(self):
 		self.ignore_linked_doctypes = (
@@ -161,10 +178,12 @@ class AssetCapitalization(StockController):
 			args.update(d.as_dict())
 			args.doctype = self.doctype
 			args.name = self.name
-			consumed_stock_item_details = get_consumed_stock_item_details(args)
+			consumed_stock_item_details = _get_consumed_stock_item_details(args)
 			for k, v in consumed_stock_item_details.items():
 				if d.meta.has_field(k) and (not d.get(k) or k in force_fields):
 					d.set(k, v)
+
+		self.split_valuation_rate_for_grouped_stock_items()
 
 		for d in self.asset_items:
 			args = self.as_dict()
@@ -186,6 +205,30 @@ class AssetCapitalization(StockController):
 			for k, v in service_item_details.items():
 				if d.meta.has_field(k) and (not d.get(k) or k in force_fields):
 					d.set(k, v)
+
+	def split_valuation_rate_for_grouped_stock_items(self):
+		groups = {}
+		for d in self.stock_items:
+			if d.item_code and d.warehouse and not (d.serial_no or d.batch_no or d.serial_and_batch_bundle):
+				groups.setdefault((d.item_code, d.warehouse), []).append(d)
+
+		for rows in groups.values():
+			if len(rows) < 2:
+				continue
+
+			cumulative_qty = 0.0
+			prev_cumulative_value = 0.0
+			for d in rows:
+				cumulative_qty += flt(d.stock_qty)
+				args = self.get_args_for_incoming_rate(d)
+				args["qty"] = -1 * cumulative_qty
+				cumulative_rate = flt(_get_incoming_rate(args, raise_error_if_no_rate=False))
+				cumulative_value = cumulative_rate * cumulative_qty
+
+				row_value = cumulative_value - prev_cumulative_value
+				d.valuation_rate = flt(row_value / d.stock_qty) if flt(d.stock_qty) else 0.0
+				d.amount = flt(flt(d.stock_qty) * d.valuation_rate, d.precision("amount"))
+				prev_cumulative_value = cumulative_value
 
 	def validate_target_item(self):
 		target_item = frappe.get_cached_doc("Item", self.target_item_code)
@@ -281,6 +324,23 @@ class AssetCapitalization(StockController):
 						)
 					)
 
+	def validate_duplicate_consumed_assets(self):
+		consumed_assets = set()
+		for d in self.asset_items:
+			if d.asset in consumed_assets:
+				frappe.throw(_("Row #{0}: Consumed Asset {1} is added more than once").format(d.idx, d.asset))
+			consumed_assets.add(d.asset)
+
+	def validate_consumed_asset_disposal_date(self):
+		for d in self.asset_items:
+			last_depreciation_date = get_last_depreciation_date(d.asset)
+			if last_depreciation_date and getdate(self.posting_date) < last_depreciation_date:
+				frappe.throw(
+					_(
+						"Row #{0}: Consumed Asset {1} cannot be capitalized before its last depreciation entry dated {2}"
+					).format(d.idx, d.asset, frappe.format(last_depreciation_date, "Date"))
+				)
+
 	def validate_service_item(self):
 		for d in self.service_items:
 			if d.item_code:
@@ -332,21 +392,27 @@ class AssetCapitalization(StockController):
 
 	@frappe.whitelist()
 	def set_warehouse_details(self):
+		self.check_permission("write")
+
 		for d in self.get("stock_items"):
 			if d.item_code and d.warehouse:
 				args = self.get_args_for_incoming_rate(d)
-				warehouse_details = get_warehouse_details(args)
+				warehouse_details = _get_warehouse_details(args)
 				d.update(warehouse_details)
+
+		self.split_valuation_rate_for_grouped_stock_items()
 
 	@frappe.whitelist()
 	def set_asset_values(self):
+		self.check_permission("write")
+
 		for d in self.get("asset_items"):
 			if d.asset:
 				finance_book = d.get("finance_book") or self.get("finance_book")
 				d.current_asset_value = flt(
-					get_asset_value_after_depreciation(d.asset, finance_book=finance_book)
+					_get_asset_value_after_depreciation(d.asset, finance_book=finance_book)
 				)
-				d.asset_value = get_value_after_depreciation_on_disposal_date(
+				d.asset_value = calculate_value_after_depreciation_on_disposal_date(
 					d.asset, self.posting_date, finance_book=finance_book
 				)
 
@@ -493,21 +559,6 @@ class AssetCapitalization(StockController):
 		# Consumed Assets
 		for item in self.asset_items:
 			asset = frappe.get_doc("Asset", item.asset)
-
-			if asset.calculate_depreciation:
-				frappe.flags.is_composite_component = True
-				try:
-					notes = _(
-						"This schedule was created when Asset {0} was consumed through Asset Capitalization {1}."
-					).format(
-						get_link_to_form(asset.doctype, asset.name),
-						get_link_to_form(self.doctype, self.get("name")),
-					)
-					depreciate_asset(asset, self.posting_date, notes)
-					asset.reload()
-				finally:
-					frappe.flags.is_composite_component = False
-
 			fixed_asset_gl_entries = get_gl_entries_on_asset_disposal(
 				asset,
 				item.asset_value,
@@ -516,10 +567,6 @@ class AssetCapitalization(StockController):
 				self.get("name"),
 				self.get("posting_date"),
 			)
-
-			asset.db_set("disposal_date", self.posting_date)
-
-			self.set_consumed_asset_status(asset)
 
 			for gle in fixed_asset_gl_entries:
 				gle["against"] = target_account
@@ -549,7 +596,9 @@ class AssetCapitalization(StockController):
 			)
 
 	def get_gl_entries_for_target_item(self, gl_entries, target_account, target_against, precision):
+		"""Debit the target with the net of the consumed credits, which follow the stock ledger on repost."""
 		if self.target_is_fixed_asset:
+			total_value = flt(sum(flt(gle.credit) - flt(gle.debit) for gle in gl_entries), precision)
 			# Capitalization
 			gl_entries.append(
 				self.get_gl_dict(
@@ -557,7 +606,7 @@ class AssetCapitalization(StockController):
 						"account": target_account,
 						"against": ", ".join(target_against),
 						"remarks": self.get("remarks") or _("Accounting Entry for Asset"),
-						"debit": flt(self.total_value, precision),
+						"debit": total_value,
 						"cost_center": self.get("cost_center"),
 					},
 					item=self,
@@ -608,30 +657,74 @@ class AssetCapitalization(StockController):
 			return
 
 		total_target_asset_value = flt(self.total_value, self.precision("total_value"))
-
-		asset_doc = frappe.get_doc("Asset", self.target_asset)
 		if self.docstatus == 2:
-			gross_purchase_amount = asset_doc.gross_purchase_amount - total_target_asset_value
-			purchase_amount = asset_doc.purchase_amount - total_target_asset_value
-			total_asset_cost = asset_doc.total_asset_cost - total_target_asset_value
-		else:
-			gross_purchase_amount = asset_doc.gross_purchase_amount + total_target_asset_value
-			purchase_amount = asset_doc.purchase_amount + total_target_asset_value
-			total_asset_cost = asset_doc.total_asset_cost + total_target_asset_value
+			total_target_asset_value *= -1
 
-		asset_doc.db_set(
-			{
-				"gross_purchase_amount": gross_purchase_amount,
-				"purchase_amount": purchase_amount,
-				"total_asset_cost": total_asset_cost,
-			}
-		)
+		self.add_to_target_asset_cost(total_target_asset_value)
 
 		frappe.msgprint(
 			_("Asset {0} has been updated. Please set the depreciation details if any and submit it.").format(
-				get_link_to_form("Asset", asset_doc.name)
+				get_link_to_form("Asset", self.target_asset)
 			)
 		)
+
+	def add_to_target_asset_cost(self, amount: float) -> None:
+		asset_doc = frappe.get_doc("Asset", self.target_asset)
+		asset_doc.db_set(
+			{
+				"gross_purchase_amount": asset_doc.gross_purchase_amount + amount,
+				"purchase_amount": asset_doc.purchase_amount + amount,
+				"total_asset_cost": asset_doc.total_asset_cost + amount,
+			}
+		)
+
+	def update_stock_item_rate(self, row_name: str, valuation_rate: float) -> None:
+		"""Called on repost when the stock ledger revalues a consumed stock row."""
+		row = self.get("stock_items", {"name": row_name})[0]
+		previous_total = self.total_value
+
+		row.valuation_rate = valuation_rate
+		self.calculate_totals()
+		difference = flt(self.total_value - previous_total, self.precision("total_value"))
+		if not difference:
+			return
+
+		target_asset_status = frappe.db.get_value("Asset", self.target_asset, "docstatus")
+		if target_asset_status == 1:
+			frappe.throw(
+				_(
+					"The cost of items consumed in Asset Capitalization {0} has changed, but its Target Asset {1} is already submitted. Cancel the Target Asset and this Asset Capitalization, then repost."
+				).format(
+					get_link_to_form(self.doctype, self.name), get_link_to_form("Asset", self.target_asset)
+				)
+			)
+
+		row.db_update()
+		self.db_update()
+		if target_asset_status == 0:
+			self.add_to_target_asset_cost(difference)
+
+	def dispose_consumed_assets(self):
+		"""Depreciate consumed assets up to the posting date and mark them capitalized.
+
+		Kept out of the GL entries, which are also rebuilt on every repost."""
+		for item in self.asset_items:
+			asset = frappe.get_doc("Asset", item.asset)
+			if asset.calculate_depreciation:
+				frappe.flags.is_composite_component = True
+				try:
+					notes = _(
+						"This schedule was created when Asset {0} was consumed through Asset Capitalization {1}."
+					).format(
+						get_link_to_form(asset.doctype, asset.name), get_link_to_form(self.doctype, self.name)
+					)
+					depreciate_asset(asset, self.posting_date, notes)
+					asset.reload()
+				finally:
+					frappe.flags.is_composite_component = False
+
+			asset.db_set("disposal_date", self.posting_date)
+			self.set_consumed_asset_status(asset)
 
 	def restore_consumed_asset_items(self):
 		for item in self.asset_items:
@@ -668,8 +761,15 @@ class AssetCapitalization(StockController):
 			)
 
 
+def check_capitalization_access():
+	"""Every lookup in this file feeds the Asset Capitalization form, so that form is the boundary."""
+	frappe.has_permission("Asset Capitalization", throw=True)
+
+
 @frappe.whitelist()
 def get_target_item_details(item_code=None, company=None):
+	check_capitalization_access()
+
 	out = frappe._dict()
 
 	# Get Item Details
@@ -707,14 +807,15 @@ def get_target_item_details(item_code=None, company=None):
 
 @frappe.whitelist()
 def get_target_asset_details(asset=None, company=None):
+	check_capitalization_access()
+
 	out = frappe._dict()
 
 	# Get Asset Details
 	asset_details = frappe._dict()
 	if asset:
+		erpnext.require_permission("Asset", asset, "select")
 		asset_details = frappe.db.get_value("Asset", asset, ["asset_name", "item_code"], as_dict=1)
-		if not asset_details:
-			frappe.throw(_("Asset {0} does not exist").format(asset))
 
 		# Re-set item code from Asset
 		out.target_item_code = asset_details.item_code
@@ -734,9 +835,23 @@ def get_target_asset_details(asset=None, company=None):
 
 @frappe.whitelist()
 def get_consumed_stock_item_details(args):
+	frappe.has_permission("Stock Ledger Entry", throw=True)
 	if isinstance(args, str):
 		args = json.loads(args)
 
+	args = frappe._dict(args)
+	if args.item_code:
+		frappe.get_cached_doc("Item", args.item_code).check_permission()
+
+	out = _get_consumed_stock_item_details(args)
+	if out.warehouse:
+		frappe.has_permission("Warehouse", doc=out.warehouse, throw=True)
+
+	return out
+
+
+def _get_consumed_stock_item_details(args) -> frappe._dict:
+	"""Row defaults for a consumed stock item; the capitalization's own permission covers them."""
 	args = frappe._dict(args)
 	out = frappe._dict()
 
@@ -775,7 +890,7 @@ def get_consumed_stock_item_details(args):
 				"serial_and_batch_bundle": args.serial_and_batch_bundle,
 			}
 		)
-		out.update(get_warehouse_details(incoming_rate_args))
+		out.update(_get_warehouse_details(incoming_rate_args))
 	else:
 		out.valuation_rate = 0
 		out.actual_qty = 0
@@ -790,30 +905,42 @@ def get_warehouse_details(args):
 
 	args = frappe._dict(args)
 
-	out = {}
 	if args.warehouse and args.item_code:
-		out = {
-			"actual_qty": get_previous_sle(args).get("qty_after_transaction") or 0,
-			"valuation_rate": get_incoming_rate(args, raise_error_if_no_rate=False),
-		}
-	return out
+		frappe.has_permission("Item", doc=args.item_code, throw=True)
+		frappe.has_permission("Warehouse", doc=args.warehouse, throw=True)
+		frappe.has_permission("Stock Ledger Entry", throw=True)
+
+	return _get_warehouse_details(args)
+
+
+def _get_warehouse_details(args) -> dict:
+	args = frappe._dict(args)
+	if not (args.warehouse and args.item_code):
+		return {}
+
+	return {
+		"actual_qty": get_previous_sle(args).get("qty_after_transaction") or 0,
+		"valuation_rate": _get_incoming_rate(args, raise_error_if_no_rate=False),
+	}
 
 
 @frappe.whitelist()
 def get_consumed_asset_details(args):
+	check_capitalization_access()
+
 	if isinstance(args, str):
 		args = json.loads(args)
 
 	args = frappe._dict(args)
+
 	out = frappe._dict()
 
 	asset_details = frappe._dict()
 	if args.asset:
+		erpnext.require_permission("Asset", args.asset, "select")
 		asset_details = frappe.db.get_value(
 			"Asset", args.asset, ["asset_name", "item_code", "item_name"], as_dict=1
 		)
-		if not asset_details:
-			frappe.throw(_("Asset {0} does not exist").format(args.asset))
 
 	out.item_code = asset_details.item_code
 	out.asset_name = asset_details.asset_name
@@ -821,9 +948,9 @@ def get_consumed_asset_details(args):
 
 	if args.asset:
 		out.current_asset_value = flt(
-			get_asset_value_after_depreciation(args.asset, finance_book=args.finance_book)
+			_get_asset_value_after_depreciation(args.asset, finance_book=args.finance_book)
 		)
-		out.asset_value = get_value_after_depreciation_on_disposal_date(
+		out.asset_value = calculate_value_after_depreciation_on_disposal_date(
 			args.asset, args.posting_date, finance_book=args.finance_book
 		)
 	else:
@@ -850,6 +977,8 @@ def get_consumed_asset_details(args):
 
 @frappe.whitelist()
 def get_service_item_details(args):
+	check_capitalization_access()
+
 	if isinstance(args, str):
 		args = json.loads(args)
 
@@ -878,8 +1007,13 @@ def get_service_item_details(args):
 
 @frappe.whitelist()
 def get_items_tagged_to_wip_composite_asset(params):
+	check_capitalization_access()
+
 	if isinstance(params, str):
 		params = json.loads(params)
+
+	target_asset = cstr(params.get("target_asset"))
+	erpnext.require_permission("Asset", target_asset, "select")
 
 	fields = [
 		"item_code",
@@ -900,9 +1034,12 @@ def get_items_tagged_to_wip_composite_asset(params):
 
 	pr_items = frappe.get_all(
 		"Purchase Receipt Item",
-		filters={"wip_composite_asset": params.get("target_asset"), "docstatus": 1},
+		filters={"wip_composite_asset": target_asset, "docstatus": 1},
 		fields=fields,
 	)
+
+	for purchase_receipt in {d.purchase_receipt for d in pr_items}:
+		erpnext.require_permission("Purchase Receipt", purchase_receipt)
 
 	stock_items = []
 	asset_items = []

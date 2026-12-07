@@ -1,11 +1,16 @@
 # Copyright (c) 2018, Frappe Technologies Pvt. Ltd. and Contributors
 # See license.txt
+import json
+
 import frappe
-from frappe.tests.utils import FrappeTestCase
-from frappe.utils import add_months, today
+from frappe.tests.utils import FrappeTestCase, change_settings
+from frappe.utils import add_days, add_months, today
 
 from erpnext import get_company_currency
+from erpnext.controllers.accounts_controller import update_child_qty_rate
+from erpnext.controllers.queries import get_blanket_orders
 from erpnext.stock.doctype.item.test_item import make_item
+from erpnext.stock.get_item_details import get_blanket_order_details
 
 from .blanket_order import make_order
 
@@ -91,6 +96,397 @@ class TestBlanketOrder(FrappeTestCase):
 		frappe.db.set_single_value("Buying Settings", "blanket_order_allowance", 10)
 		po.submit()
 
+	@change_settings("Selling Settings", {"blanket_order_allowance": 0})
+	@change_settings("Buying Settings", {"blanket_order_allowance": 0})
+	@change_settings(
+		"Stock Settings",
+		{"over_delivery_receipt_allowance": 10, "role_allowed_to_over_deliver_receive": "Stock Manager"},
+	)
+	def test_stock_over_delivery_role_does_not_bypass_blanket_order_allowance(self):
+		test_user = frappe.get_doc("User", "test@example.com")
+		test_user.add_roles("Accounts User", "Stock Manager")
+
+		frappe.clear_cache()
+		for blanket_order_type, doctype, date_field in (
+			("Selling", "Sales Order", "delivery_date"),
+			("Purchasing", "Purchase Order", "schedule_date"),
+		):
+			bo = make_blanket_order(blanket_order_type=blanket_order_type, quantity=100)
+			frappe.flags.args.doctype = doctype
+			order = make_order(bo.name)
+			order.currency = get_company_currency(order.company)
+			setattr(order, date_field, today())
+			order.items[0].qty = 110
+
+			with self.set_user("test@example.com"):
+				order.flags.ignore_permissions = True
+				self.assertRaises(frappe.ValidationError, order.submit)
+
+	@change_settings("Buying Settings", {"blanket_order_allowance": 0})
+	def test_over_order_check_uses_stock_qty(self):
+		item = make_box_item("_Test Blanket Order Box Item")
+		bo = make_blanket_order(blanket_order_type="Purchasing", quantity=100, item_code=item)
+
+		po = make_purchase_order_against(bo, qty=9)
+		po.items[0].uom = "Box"
+		po.items[0].conversion_factor = 12
+		po.items[0].warehouse = "_Test Warehouse - _TC"
+		self.assertRaisesRegex(frappe.ValidationError, "cannot be ordered more than", po.submit)
+
+		po.items[0].qty = 8
+		po.submit()
+		self.assertEqual(frappe.db.get_value("Blanket Order Item", bo.items[0].name, "ordered_qty"), 96)
+
+	def test_blanket_order_rate_applies_per_stock_uom(self):
+		item = make_box_item("_Test Blanket Order Box Item")
+		bo = make_blanket_order(blanket_order_type="Purchasing", quantity=100, item_code=item, rate=100)
+
+		po = make_purchase_order_against(bo, qty=1)
+		po.items[0].update({"uom": "Box", "conversion_factor": 12, "warehouse": "_Test Warehouse - _TC"})
+		po.items[0].rate = 1200
+		po.save()
+
+		po.reload()
+		po.calculate_taxes_and_totals()
+		self.assertEqual(po.items[0].blanket_order_rate, 100)
+		self.assertEqual(po.items[0].rate, 1200)
+		self.assertEqual(po.items[0].discount_amount, 0)
+
+	def test_saved_order_with_different_price_list_and_blanket_rate(self):
+		from erpnext.stock.get_item_details import apply_price_list
+
+		item = make_item("_Test BO Diff Price Item").name
+		if not frappe.db.exists("Item Price", {"item_code": item, "price_list": "_Test Price List"}):
+			frappe.get_doc(
+				{
+					"doctype": "Item Price",
+					"item_code": item,
+					"price_list": "_Test Price List",
+					"price_list_rate": 200,
+				}
+			).insert()
+
+		bo = make_blanket_order(blanket_order_type="Purchasing", quantity=100, item_code=item, rate=100)
+		po = make_purchase_order_against(bo, qty=100)
+		po.buying_price_list = "_Test Price List"
+		po.items[0].warehouse = "_Test Warehouse - _TC"
+		po.items[0].price_list_rate = 200
+		po.items[0].rate = 100
+		po.save()
+
+		# Server should not calculate an accidental discount against price_list_rate
+		self.assertEqual(po.items[0].blanket_order_rate, 100)
+		self.assertEqual(po.items[0].price_list_rate, 200)
+		self.assertEqual(po.items[0].rate, 100)
+		self.assertEqual(po.items[0].discount_amount, 0)
+
+		# Reload, change qty, and re-apply price list as on the client form
+		po.reload()
+		po.items[0].qty = 10
+		res = apply_price_list(po.as_json())
+		self.assertEqual(res["children"][0]["price_list_rate"], 200)
+
+		po.save()
+		self.assertEqual(po.items[0].blanket_order_rate, 100)
+		self.assertEqual(po.items[0].rate, 100)
+		self.assertEqual(po.items[0].discount_amount, 0)
+
+	def test_order_with_pricing_rule_can_be_invoiced_at_the_same_rate(self):
+		from erpnext.buying.doctype.purchase_order.purchase_order import make_purchase_invoice
+
+		item = make_item("_Test BO Pricing Rule Item", {"is_stock_item": 1}).name
+		frappe.get_doc(
+			{
+				"doctype": "Item Price",
+				"item_code": item,
+				"price_list": "_Test Price List",
+				"price_list_rate": 200,
+			}
+		).insert()
+		frappe.get_doc(
+			{
+				"doctype": "Pricing Rule",
+				"title": "_Test BO Pricing Rule",
+				"apply_on": "Item Code",
+				"items": [{"item_code": item}],
+				"buying": 1,
+				"rate_or_discount": "Discount Percentage",
+				"discount_percentage": 10,
+				"company": "_Test Company",
+				"currency": "INR",
+			}
+		).insert()
+
+		bo = make_blanket_order(blanket_order_type="Purchasing", quantity=100, item_code=item, rate=100)
+		po = make_purchase_order_against(bo, qty=10)
+		po.buying_price_list = "_Test Price List"
+		po.items[0].warehouse = "_Test Warehouse - _TC"
+		po.items[0].price_list_rate = None
+		po.insert()
+		po.submit()
+
+		pi = make_purchase_invoice(po.name)
+		pi.insert()
+		self.assertEqual(pi.items[0].rate, po.items[0].rate)
+
+	def test_order_must_match_blanket_order_party_and_type(self):
+		bo = make_blanket_order(blanket_order_type="Purchasing", quantity=100)
+
+		other_party = make_purchase_order_against(bo, qty=4)
+		other_party.supplier = "_Test Supplier 1"
+		self.assertRaisesRegex(frappe.ValidationError, "is for", other_party.insert)
+
+		selling_bo = make_blanket_order(blanket_order_type="Selling", quantity=100)
+		wrong_type = make_purchase_order_against(bo, qty=4)
+		wrong_type.items[0].blanket_order = selling_bo.name
+		self.assertRaisesRegex(frappe.ValidationError, "cannot be used on", wrong_type.insert)
+
+		make_purchase_order_against(bo, qty=4).insert()
+
+	@change_settings("Buying Settings", {"blanket_order_allowance": 0})
+	def test_closed_order_keeps_its_received_qty(self):
+		bo = make_blanket_order(blanket_order_type="Purchasing", quantity=100)
+		po = make_purchase_order_against(bo, qty=100)
+		po.submit()
+		receive_purchase_order(po, 80)
+
+		po.reload()
+		po.update_status("Closed")
+		self.assertEqual(blanket_order_ordered_qty(bo), 80)
+		self.assertRaisesRegex(
+			frappe.ValidationError,
+			"cannot be ordered more than",
+			make_purchase_order_against(bo, qty=30).submit,
+		)
+
+		make_purchase_order_against(bo, qty=20).submit()
+		po.reload()
+		self.assertRaisesRegex(
+			frappe.ValidationError, "cannot be ordered more than", po.update_status, "Draft"
+		)
+
+	def test_to_date_edited_after_submit_cannot_be_before_from_date(self):
+		bo = make_blanket_order(blanket_order_type="Purchasing")
+		bo.db_set("from_date", add_days(today(), 30))
+		bo.reload()
+
+		bo.to_date = add_days(today(), 1)
+		self.assertRaises(frappe.ValidationError, bo.save)
+
+		bo.reload()
+		bo.to_date = add_days(today(), 60)
+		bo.save()
+
+	def test_blanket_order_rate_is_set_by_the_server(self):
+		bo = make_blanket_order(blanket_order_type="Purchasing", quantity=100, rate=100)
+		po = make_purchase_order_against(bo, qty=10)
+		po.items[0].blanket_order_rate = 999
+		po.items[0].rate = 150
+		po.insert()
+
+		self.assertEqual(po.items[0].blanket_order_rate, 100)
+		self.assertIn("differs from the rate", str(frappe.message_log[-1]))
+
+		po.reload()
+		po.calculate_taxes_and_totals()
+		self.assertEqual(po.items[0].rate, 150)
+		self.assertEqual(po.items[0].discount_amount, 0)
+		self.assertEqual(po.items[0].margin_rate_or_amount, 50)
+
+	def test_order_row_item_must_be_in_the_blanket_order(self):
+		from erpnext.selling.doctype.sales_order.test_sales_order import make_sales_order
+
+		other_item = make_item("_Test Blanket Order Missing Item", {"is_stock_item": 1}).name
+		bo = make_blanket_order(blanket_order_type="Selling", quantity=10, rate=90)
+
+		so = make_sales_order(item_code=other_item, qty=500, do_not_save=True)
+		so.items[0].against_blanket_order = 1
+		so.items[0].blanket_order = bo.name
+		so.items[0].blanket_order_rate = 90
+
+		self.assertRaisesRegex(frappe.ValidationError, "is not in Blanket Order", so.insert)
+
+	def test_item_change_clears_a_blanket_order_without_the_new_item(self):
+		from erpnext.stock.get_item_details import get_item_details
+
+		other_item = make_item("_Test Blanket Order Missing Item", {"is_stock_item": 1}).name
+		bo = make_blanket_order(blanket_order_type="Selling", quantity=10, rate=90)
+
+		details = get_item_details(
+			{
+				"item_code": other_item,
+				"company": bo.company,
+				"customer": bo.customer,
+				"doctype": "Sales Order",
+				"currency": get_company_currency(bo.company),
+				"conversion_rate": 1,
+				"transaction_date": today(),
+				"against_blanket_order": 1,
+				"blanket_order": bo.name,
+				"name": None,
+			}
+		)
+
+		self.assertEqual(details.against_blanket_order, 1)
+		self.assertIsNone(details.blanket_order)
+		self.assertEqual(details.blanket_order_rate, 0)
+
+	def test_party_and_order_type_are_enforced(self):
+		bo = new_blanket_order(blanket_order_type="Selling")
+		bo.supplier = "_Test Supplier"
+		self.assertRaises(frappe.MandatoryError, bo.insert)
+
+		bo.customer = "_Test Customer"
+		bo.insert()
+		self.assertIsNone(bo.supplier)
+		bo.submit()
+
+		frappe.flags.args.doctype = "Purchase Order"
+		self.assertRaisesRegex(frappe.ValidationError, "cannot be made from", make_order, bo.name)
+
+		untyped = new_blanket_order(blanket_order_type=None)
+		self.assertRaises(frappe.MandatoryError, untyped.insert)
+
+	@change_settings("Buying Settings", {"blanket_order_allowance": 0})
+	def test_blanket_order_lookup_skips_fully_ordered_order(self):
+		item = make_item("_Test Blanket Order Lookup Item", {"is_stock_item": 1}).name
+		used_up = make_blanket_order(blanket_order_type="Purchasing", quantity=10, rate=100, item_code=item)
+		po = make_purchase_order_against(used_up, qty=10)
+		po.items[0].warehouse = "_Test Warehouse - _TC"
+		po.submit()
+		open_order = make_blanket_order(
+			blanket_order_type="Purchasing", quantity=100, rate=90, item_code=item
+		)
+
+		details = get_purchase_blanket_order_details(open_order, item)
+		self.assertEqual(details.blanket_order, open_order.name)
+		self.assertEqual(details.blanket_order_rate, 90)
+
+	@change_settings("Buying Settings", {"blanket_order_allowance": 10})
+	def test_blanket_order_lookup_keeps_order_within_allowance(self):
+		item = make_item("_Test Blanket Order Allowance Lookup Item", {"is_stock_item": 1}).name
+		bo = make_blanket_order(blanket_order_type="Purchasing", quantity=100, rate=90, item_code=item)
+		po = make_purchase_order_against(bo, qty=100)
+		po.items[0].warehouse = "_Test Warehouse - _TC"
+		po.submit()
+
+		self.assertEqual(get_purchase_blanket_order_details(bo, item).blanket_order, bo.name)
+
+	def test_quotation_uses_only_a_selling_blanket_order_of_its_customer(self):
+		from erpnext.crm.doctype.lead.test_lead import make_lead
+		from erpnext.selling.doctype.quotation.test_quotation import make_quotation
+
+		item = make_item("_Test Blanket Order Quotation Item", {"is_stock_item": 1}).name
+		purchasing = make_blanket_order(blanket_order_type="Purchasing", rate=40, item_code=item)
+		other_customer = make_blanket_order(
+			blanket_order_type="Selling", customer="_Test Customer 1", rate=60, item_code=item
+		)
+		selling = make_blanket_order(blanket_order_type="Selling", rate=90, item_code=item)
+		for bo, days in ((purchasing, 3), (other_customer, 5)):
+			bo.db_set("to_date", add_days(today(), days))
+
+		lookup = {
+			"company": "_Test Company",
+			"customer": selling.customer,
+			"doctype": "Quotation",
+			"item_code": item,
+			"quotation_to": "Customer",
+			"transaction_date": today(),
+		}
+		self.assertEqual(get_blanket_order_details(lookup).blanket_order, selling.name)
+		self.assertFalse(get_blanket_order_details({**lookup, "customer": None}))
+
+		link_filters = {
+			"company": "_Test Company",
+			"blanket_order_type": "Selling",
+			"item": item,
+			"party": selling.customer,
+			"quotation_to": "Customer",
+		}
+		orders = get_blanket_orders("Blanket Order", "", "name", 0, 20, link_filters)
+		self.assertEqual([order[0] for order in orders], [selling.name])
+
+		def quotation_against(bo):
+			quotation = make_quotation(item_code=item, party_name=selling.customer, do_not_save=True)
+			quotation.items[0].against_blanket_order = 1
+			quotation.items[0].blanket_order = bo.name
+			return quotation
+
+		self.assertRaisesRegex(
+			frappe.ValidationError, "cannot be used on", quotation_against(purchasing).insert
+		)
+		self.assertRaisesRegex(frappe.ValidationError, "is for", quotation_against(other_customer).insert)
+		quotation_against(selling).insert()
+
+		lead = make_lead()
+		frappe.db.set_value("Customer", other_customer.customer, "lead_name", lead.name)
+		lead_lookup = {**lookup, "quotation_to": "Lead", "customer": lead.name}
+		self.assertEqual(get_blanket_order_details(lead_lookup).blanket_order, other_customer.name)
+		lead_filters = {**link_filters, "party": lead.name, "quotation_to": "Lead"}
+		orders = get_blanket_orders("Blanket Order", "", "name", 0, 20, lead_filters)
+		self.assertEqual([order[0] for order in orders], [other_customer.name])
+		lead_quotation = quotation_against(other_customer)
+		lead_quotation.update({"quotation_to": "Lead", "party_name": lead.name})
+		lead_quotation.insert()
+
+	def test_blanket_order_link_matches_the_typed_text(self):
+		item = make_item("_Test Blanket Order Search Item", {"is_stock_item": 1}).name
+		first = make_blanket_order(blanket_order_type="Purchasing", item_code=item)
+		second = make_blanket_order(blanket_order_type="Purchasing", item_code=item)
+		link_filters = {
+			"company": "_Test Company",
+			"blanket_order_type": "Purchasing",
+			"item": item,
+			"party": first.supplier,
+		}
+
+		orders = get_blanket_orders("Blanket Order", first.name, "name", 0, 20, link_filters)
+		self.assertEqual([order[0] for order in orders], [first.name])
+		orders = get_blanket_orders("Blanket Order", "", "name", 0, 20, link_filters)
+		self.assertCountEqual([order[0] for order in orders], [first.name, second.name])
+		self.assertEqual(len(get_blanket_orders("Blanket Order", "", "name", 0, 1, link_filters)), 1)
+
+	def test_blanket_order_lookup_keeps_order_without_qty_limit(self):
+		item = make_item("_Test Blanket Order No Limit Lookup Item", {"is_stock_item": 1}).name
+		bo = new_blanket_order(blanket_order_type="Purchasing")
+		bo.supplier = "_Test Supplier"
+		bo.items[0].item_code = item
+		bo.items[0].qty = 0
+		bo.items[0].rate = 90
+		bo.submit()
+
+		po = make_purchase_order_against(bo, qty=25)
+		po.items[0].warehouse = "_Test Warehouse - _TC"
+		po.submit()
+
+		details = get_purchase_blanket_order_details(bo, item)
+		self.assertTrue(details)
+		self.assertEqual(details.blanket_order, bo.name)
+		self.assertEqual(details.blanket_order_rate, 90)
+
+	def test_blanket_order_lookup_skips_order_not_started(self):
+		item = make_item("_Test Blanket Order Not Started Lookup Item", {"is_stock_item": 1}).name
+		bo = make_blanket_order(blanket_order_type="Purchasing", quantity=100, rate=90, item_code=item)
+		bo.db_set("from_date", add_days(today(), 30))
+
+		self.assertFalse(get_purchase_blanket_order_details(bo, item))
+
+	@change_settings("Buying Settings", {"blanket_order_allowance": 0})
+	def test_last_fraction_of_blanket_order_can_be_ordered(self):
+		item = make_item(properties={"stock_uom": "Kg", "is_stock_item": 0}).name
+		bo = make_blanket_order(blanket_order_type="Purchasing", quantity=1, item_code=item)
+
+		frappe.flags.args.doctype = "Purchase Order"
+		for qty in (0.9, 0.1):
+			po = make_order(bo.name)
+			po.currency = get_company_currency(po.company)
+			po.schedule_date = today()
+			po.items[0].qty = qty
+			po.submit()
+
+		bo.reload()
+		self.assertEqual(bo.items[0].ordered_qty, 1)
+
 	def test_party_item_code(self):
 		item_doc = make_item("_Test Item 1 for Blanket Order")
 		item_code = item_doc.name
@@ -112,6 +508,86 @@ class TestBlanketOrder(FrappeTestCase):
 
 		bo = make_blanket_order(blanket_order_type="Purchasing", supplier=supplier, item_code=item_code)
 		self.assertEqual(bo.items[0].party_item_code, "SUPP-PART-1")
+
+	@change_settings("Buying Settings", {"blanket_order_allowance": 10})
+	def test_blanket_order_allowance_applies_to_blanket_order_qty(self):
+		bo = make_blanket_order(blanket_order_type="Purchasing", quantity=100)
+		orders = [make_purchase_order_against(bo, qty=qty) for qty in (90, 15, 10)]
+		orders[0].submit()
+		orders[1].submit()
+
+		self.assertRaises(frappe.ValidationError, orders[2].submit)
+
+	def test_update_items_refreshes_blanket_order_of_removed_row(self):
+		bo = make_blanket_order(blanket_order_type="Purchasing", quantity=100)
+		po = make_purchase_order_against(bo, qty=10)
+		second_item = make_item("_Test Blanket Order Second Item", {"is_stock_item": 1}).name
+		po.append(
+			"items",
+			{
+				"item_code": second_item,
+				"qty": 5,
+				"rate": 100,
+				"warehouse": po.items[0].warehouse,
+				"schedule_date": today(),
+			},
+		)
+		po.submit()
+		self.assertEqual(frappe.db.get_value("Blanket Order Item", {"parent": bo.name}, "ordered_qty"), 10)
+
+		# Keep only the row without a blanket order
+		update_purchase_order_row_qty(po, po.items[1], 5)
+
+		self.assertEqual(frappe.db.get_value("Blanket Order Item", {"parent": bo.name}, "ordered_qty"), 0)
+
+	def test_update_items_cannot_raise_qty_past_blanket_order(self):
+		bo = make_blanket_order(blanket_order_type="Purchasing", quantity=100)
+		po = make_purchase_order_against(bo, qty=50)
+		po.submit()
+		row = po.items[0]
+
+		self.assertRaises(frappe.ValidationError, update_purchase_order_row_qty, po, row, 250)
+		self.assertEqual(frappe.db.get_value("Purchase Order Item", row.name, "qty"), 50)
+
+		update_purchase_order_row_qty(po, row, 100)
+		self.assertEqual(frappe.db.get_value("Blanket Order Item", bo.items[0].name, "ordered_qty"), 100)
+
+	@change_settings("Buying Settings", {"blanket_order_allowance": 0, "allow_multiple_items": 1})
+	def test_update_items_checks_the_net_change(self):
+		bo = make_blanket_order(blanket_order_type="Purchasing", quantity=100)
+		po = make_purchase_order_against(bo, qty=50)
+		po.append("items", {**po.items[0].as_dict(), "name": None, "idx": None, "qty": 50})
+		po.submit()
+
+		payload = [
+			{
+				"docname": row.name,
+				"item_code": row.item_code,
+				"qty": qty,
+				"rate": row.rate,
+				"uom": row.uom,
+				"conversion_factor": row.conversion_factor,
+				"schedule_date": str(row.schedule_date),
+			}
+			for row, qty in zip(po.items, (40, 60), strict=True)
+		]
+		update_child_qty_rate("Purchase Order", json.dumps(payload), po.name)
+
+		self.assertEqual(
+			[frappe.db.get_value("Purchase Order Item", row.name, "qty") for row in po.items], [40, 60]
+		)
+
+	@change_settings("Buying Settings", {"blanket_order_allowance": 0, "allow_multiple_items": 1})
+	def test_update_items_counts_the_qty_of_deleted_rows(self):
+		bo = make_blanket_order(blanket_order_type="Purchasing", quantity=100)
+		po = make_purchase_order_against(bo, qty=80)
+		po.append("items", {**po.items[0].as_dict(), "name": None, "idx": None, "qty": 20})
+		po.submit()
+
+		update_purchase_order_row_qty(po, po.items[0], 100)
+
+		self.assertEqual(frappe.db.get_value("Purchase Order Item", po.items[0].name, "qty"), 100)
+		self.assertFalse(frappe.db.exists("Purchase Order Item", po.items[1].name))
 
 
 def make_blanket_order(**args):
@@ -140,3 +616,71 @@ def make_blanket_order(**args):
 	bo.insert()
 	bo.submit()
 	return bo
+
+
+def make_purchase_order_against(blanket_order, qty):
+	frappe.flags.args.doctype = "Purchase Order"
+	po = make_order(blanket_order.name)
+	po.currency = get_company_currency(po.company)
+	po.schedule_date = today()
+	po.items[0].qty = qty
+	return po
+
+
+def update_purchase_order_row_qty(po, row, qty):
+	payload = {
+		"docname": row.name,
+		"item_code": row.item_code,
+		"qty": qty,
+		"rate": row.rate,
+		"uom": row.uom,
+		"conversion_factor": row.conversion_factor,
+		"schedule_date": str(row.schedule_date),
+	}
+	update_child_qty_rate("Purchase Order", json.dumps([payload]), po.name)
+
+
+def make_box_item(item_code):
+	return make_item(
+		item_code,
+		{
+			"is_stock_item": 1,
+			"stock_uom": "Nos",
+			"uoms": [{"uom": "Nos", "conversion_factor": 1}, {"uom": "Box", "conversion_factor": 12}],
+		},
+	).name
+
+
+def receive_purchase_order(po, qty):
+	from erpnext.buying.doctype.purchase_order.purchase_order import make_purchase_receipt
+
+	receipt = make_purchase_receipt(po.name)
+	receipt.items[0].qty = qty
+	receipt.submit()
+	return receipt
+
+
+def blanket_order_ordered_qty(bo):
+	return frappe.db.get_value("Blanket Order Item", bo.items[0].name, "ordered_qty")
+
+
+def new_blanket_order(blanket_order_type):
+	bo = frappe.new_doc("Blanket Order")
+	bo.blanket_order_type = blanket_order_type
+	bo.company = "_Test Company"
+	bo.from_date = today()
+	bo.to_date = add_months(bo.from_date, months=12)
+	bo.append("items", {"item_code": "_Test Item", "qty": 10, "rate": 100})
+	return bo
+
+
+def get_purchase_blanket_order_details(blanket_order, item_code):
+	return get_blanket_order_details(
+		{
+			"company": "_Test Company",
+			"supplier": blanket_order.supplier,
+			"doctype": "Purchase Order",
+			"item_code": item_code,
+			"transaction_date": today(),
+		}
+	)

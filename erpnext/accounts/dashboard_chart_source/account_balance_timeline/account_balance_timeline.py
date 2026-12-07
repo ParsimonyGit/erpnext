@@ -25,6 +25,7 @@ def get(
 ):
 	if chart_name:
 		chart = frappe.get_doc("Dashboard Chart", chart_name)
+		chart.check_permission("read")
 	else:
 		chart = frappe._dict(frappe.parse_json(chart))
 	timespan = chart.timespan
@@ -52,6 +53,9 @@ def get(
 				account, get_link_to_form("Dashboard Chart", chart_name)
 			)
 		)
+
+	# authorise the account itself, as get_balance_on() does; doc= brings User Permissions with it
+	frappe.has_permission("Account", doc=account, throw=True)
 
 	if not to_date:
 		to_date = nowdate()
@@ -129,6 +133,8 @@ def get_dates_from_timegrain(from_date, to_date, timegrain):
 		months = 1
 	elif "Quarterly" == timegrain:
 		months = 3
+	elif "Yearly" == timegrain:
+		years = 1
 
 	dates = [get_period_ending(from_date, timegrain)]
 	while getdate(dates[-1]) < getdate(to_date):
